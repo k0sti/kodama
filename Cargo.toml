@@ -1,0 +1,8 @@
+[package]
+name = "kodama"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Context-graph agent harness: context as a view onto a shared file tree"
+repository = "https://github.com/k0sti/kodama"
+readme = "README.md"
