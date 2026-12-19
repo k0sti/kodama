@@ -6,10 +6,10 @@ A context-graph LLM agent harness: context as a view onto a shared file tree.
 over ACP and check edits against the file version seen by the session.
 See [ROADMAP.md](ROADMAP.md) for the remaining milestones.
 
-An agent opens and closes nodes in a tree of files. The harness renders its
-view into model context. Unused nodes gradually fade; a cost rule decides when
-rebuilding the context is worth the lost cache. Agents and people can share
-the tree while keeping separate views.
+Agents and people can share a file tree while keeping separate views.
+Each agent chooses which nodes to open, pin and close. The diagram shows
+the intended architecture. Automatic fading, cost-based rebuilds and
+tool discovery are planned milestones.
 
 ```mermaid
 flowchart LR
@@ -62,10 +62,10 @@ Kodama works over local folders. A host can supply a private workspace per
 ACP session with `acp::serve_with_workspace`. To persist a conversation,
 keep `stream::Streams` outside the agent sandbox. Pass it an agent directory,
 call `start` before forwarding each text prompt and `receive` for replies
-and updates. Each session gets a distinct `<id>/stream.md` containing user
-messages, visible assistant text, short file action receipts and completion
-markers. This saves an inspectable transcript. Loading a past session and
-rebuilding model context from that transcript remain future work.
+and updates. The first prompt creates a Markdown stream named `<id>.md`.
+It records user messages, visible assistant text, short file action
+receipts and completion markers. See [Resuming ACP conversations](#resuming-acp-conversations)
+for listing sessions, replaying messages and restoring model context.
 
 ## Build
 
