@@ -253,6 +253,7 @@ pub(crate) struct Workspace {
     pub view: View,
     versions: HashMap<PathBuf, String>,
     pub injected: String,
+    pub fading: crate::fading::Context,
     pub done: bool,
 }
 pub(crate) type Output = Arc<dyn Fn(String) + Send + Sync>;
@@ -617,7 +618,9 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                         Ok(KValue::Null)
                     }
                     "close" => {
-                        workspace.lock().unwrap().view.close(arg);
+                        let mut state = workspace.lock().unwrap();
+                        state.view.close(arg);
+                        state.fading.close(arg);
                         Ok(KValue::Null)
                     }
                     _ => {
@@ -630,7 +633,14 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                             path: Some(arg.into()),
                             raw_input: json!({"path":arg}),
                         });
-                        let selection = Node::new(arg).load(&env.root);
+                        let selection = Node::new(arg).load(&env.root).and_then(|item|{
+                            let state=workspace.lock().unwrap();
+                            if state.limited && (action=="pin" || state.view.pinned.iter().any(|id|id==arg))
+                                && !state.fading.pin_fits(arg,item.render(arg,action).len()){
+                                return Err("Pinned context exceeds 48 KiB. Close a pin or pin a shorter range.".into())
+                            }
+                            Ok(item)
+                        });
                         let note = match &selection {
                             Ok(item) => format!("opened {} bytes", item.text.len()),
                             Err(e) => e.clone(),
@@ -645,6 +655,10 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                         let mut state = workspace.lock().unwrap();
                         state.view.select(arg, action == "pin");
                         let text = truncate_utf8(&selection.render(arg, action), MAX_READ_BYTES);
+                        if state.limited {
+                            let pinned = state.view.pinned.iter().any(|id| id == arg);
+                            state.fading.open(arg, &text, pinned);
+                        }
                         state.injected.push_str(&text);
                         if let Some((path, source)) = selection.snapshot {
                             state.versions.insert(path, source);

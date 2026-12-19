@@ -255,8 +255,13 @@ fn render_prompt(ctx: &mut Context, root: &Path, note: &str, instruction: &str) 
 }
 
 fn main() -> Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    let usage = "usage: cargo run --locked --example m3 -- rename COMMIT [--provider EXECUTABLE]";
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let mut arms = [Arm::Flat, Arm::Tree];
+    if args.last().is_some_and(|s| s == "--tree-first") {
+        args.pop();
+        arms.reverse();
+    }
+    let usage = "usage: cargo run --locked --example m3 -- rename COMMIT [--provider EXECUTABLE] [--tree-first]";
     let (revision, provider) = match args.as_slice() {
         [task, rev] if task == "rename" => (rev, Provider::Scripted),
         [task, rev, flag, path] if task == "rename" && flag == "--provider" => {
@@ -287,7 +292,7 @@ fn main() -> Result<()> {
         return Err("check out a clean copy of the requested commit before running".into());
     }
     let mut passed = true;
-    for arm in [Arm::Flat, Arm::Tree] {
+    for arm in arms {
         let row = run(arm, sha, &provider);
         println!("{}", serde_json::to_string(&row)?);
         passed &= row.quality.as_deref() == Some("pass");
@@ -317,7 +322,7 @@ mod tests {
         assert_ne!(rows[0].prompt_bytes, rows[1].prompt_bytes);
     }
     #[test]
-    fn closed_text_only_remains_in_flat_history() {
+    fn close_marks_until_rebuild_and_both_arms_bound_individual_nodes() {
         for arm in [Arm::Flat, Arm::Tree] {
             let scratch = Scratch::new(arm).unwrap();
             let root = &scratch.0;
@@ -325,6 +330,9 @@ mod tests {
             let mut ctx = Context::new(arm);
             ctx.open(root, TARGETS[0]).unwrap();
             ctx.close(TARGETS[0]);
+            assert!(ctx.render(root, LIMIT).unwrap().contains("apply_changes"));
+            ctx.open(root, "decoy-01.txt").unwrap();
+            ctx.open(root, "decoy-02.txt").unwrap();
             assert_eq!(
                 ctx.render(root, LIMIT).unwrap().contains("apply_changes"),
                 matches!(arm, Arm::Flat)

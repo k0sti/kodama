@@ -628,12 +628,15 @@ fn long_threads_keep_latest_request_and_include_opened_text_once() {
     }
     let last = history.last().unwrap();
     assert!(last.iter().any(|m| m.content == "next task"));
-    assert!(
-        last.last()
-            .unwrap()
-            .content
-            .contains("Large tool result shortened")
+    // Repeated opens now collapse to one full snapshot instead of truncating copies.
+    assert_eq!(
+        last.iter()
+            .map(|m| m.content.matches("unique-marker").count())
+            .sum::<usize>(),
+        1
     );
+    assert!(last.iter().any(|m| m.content.contains(&"界".repeat(9500))));
+    assert!(session.rebuilds() > 0);
 }
 
 #[test]
@@ -1241,4 +1244,51 @@ fn idle_windows_share_history_but_turns_require_a_current_snapshot() {
     b.receive(&json!({"id":1,"error":{"code":-32603}})).unwrap();
     assert_eq!(a.load(&sid, cwd).unwrap().len(), 3);
     assert!(!a.load_snapshot(&sid, cwd).unwrap().1);
+}
+
+#[test]
+fn echo_rebuild_keeps_pinned_decision_and_goal_then_reopens_full_selection() {
+    use kodama::agent::AgentSession;
+    let dir = TempDir::new("rebuild");
+    fs::write(dir.0.join("decision"), "DECISION-709").unwrap();
+    fs::write(
+        dir.0.join("old"),
+        format!("{}RECOVER-84", "界".repeat(1600)),
+    )
+    .unwrap();
+    fs::write(dir.0.join("pressure"), "x".repeat(21000)).unwrap();
+    let client = MockClient::new(vec![
+        "```echo\npin 'decision'\nopen 'old'\n```",
+        "```echo\nclose 'old'\nopen 'pressure'\n```",
+        "```echo\nclose 'pressure'\nopen 'old'\n```",
+        "```echo\nfinish 'ok'\n```",
+    ]);
+    let mut session = AgentSession::new(dir.0.clone(), client.clone())
+        .echo_only()
+        .with_context_budget(5000, 3500)
+        .unwrap();
+    session
+        .run_turn(
+            "CURRENT-72",
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+    let calls = client.seen_messages.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    let joined = |i: usize| {
+        calls[i]
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<String>()
+    };
+    assert!(joined(1).contains("RECOVER-84"));
+    assert!(!joined(2).contains("RECOVER-84"));
+    assert!(joined(3).contains("RECOVER-84"));
+    assert!(!joined(3).contains(&"x".repeat(1000)));
+    for i in [2, 3] {
+        assert_eq!(joined(i).matches("DECISION-709").count(), 1);
+        assert!(joined(i).contains("CURRENT-72"));
+    }
+    assert!(session.rebuilds() >= 2);
 }

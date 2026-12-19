@@ -158,6 +158,19 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
     workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
     history: Option<crate::stream::Streams>,
 ) -> std::io::Result<()> {
+    let limits = if echo_only {
+        std::env::var_os("KODAMA_CONTEXT_TOKENS").map(|raw|{
+            let invalid=||std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "KODAMA_CONTEXT_TOKENS expects trigger,target with 0 < target < trigger <= 26624");
+            let (a,b)=raw.to_str().and_then(|s|s.split_once(',')).ok_or_else(invalid)?;
+            let trigger=a.parse::<usize>().map_err(|_|invalid())?;
+            let target=b.parse::<usize>().map_err(|_|invalid())?;
+            if trigger>26624 || target==0 || target>=trigger{return Err(invalid())}
+            Ok((trigger,target))
+        }).transpose()?
+    } else {
+        None
+    };
     let mut writer = JsonRpcWriter::new(writer);
     writer.history = history.map(|h| Arc::new(Mutex::new(h)));
     let sessions: Arc<Mutex<HashMap<String, Arc<SessionSlot>>>> =
@@ -306,6 +319,11 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
                         }
 
                         let mut agent = AgentSession::new(cwd.clone(), client.clone());
+                        if let Some((trigger, target)) = limits {
+                            agent = agent
+                                .with_context_budget(trigger, target)
+                                .map_err(std::io::Error::other)?;
+                        }
                         if echo_only {
                             let mail = match scopes.entry(cwd).or_default().register(&session_id) {
                                 Ok(m) => m,

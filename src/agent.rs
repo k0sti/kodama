@@ -60,6 +60,9 @@ pub struct AgentSession {
     call_counter: Arc<AtomicU64>,
     max_rounds: usize,
     session_cost: f64,
+    // Prefix byte counts in user-role tool results, never inferred from untrusted text.
+    injections: Vec<(usize, usize)>,
+    rebuilt: String,
 }
 
 impl AgentSession {
@@ -75,6 +78,8 @@ impl AgentSession {
             call_counter: Arc::new(AtomicU64::new(0)),
             max_rounds: DEFAULT_MAX_ROUNDS,
             session_cost: 0.0,
+            injections: Vec::new(),
+            rebuilt: String::new(),
         }
     }
 
@@ -97,11 +102,15 @@ impl AgentSession {
     pub(crate) fn refresh(&mut self, turns: &[crate::stream::Turn]) {
         self.messages.truncate(1);
         self.turn_starts.clear();
+        self.injections.clear();
+        self.rebuilt.clear();
         {
             let mut state = self.workspace.lock().unwrap();
             let mail = state.mail.take();
+            let fading = state.fading.empty();
             *state = Default::default();
             state.mail = mail;
+            state.fading = fading;
             state.limited = self.strict;
         }
         self.restore(turns);
@@ -141,13 +150,56 @@ impl AgentSession {
         &self.messages
     }
 
-    // Retain user turns preferentially over old file dumps. Stream files stay intact.
-    fn compact(&mut self) {
-        // Leave space for the host prompt, pending peer messages and framing.
-        const LIMIT: usize = 104 * 1024;
+    pub fn with_context_budget(
+        self,
+        trigger_tokens: usize,
+        target_tokens: usize,
+    ) -> Result<Self, String> {
+        self.workspace.lock().unwrap().fading =
+            crate::fading::Context::new(trigger_tokens, target_tokens)?.with_costs(
+                crate::budget::ModelPricing::for_model(self.client.model()),
+                4,
+            );
+        Ok(self)
+    }
+    pub fn rebuilds(&self) -> usize {
+        self.workspace.lock().unwrap().fading.rebuilds()
+    }
+
+    fn compact(&mut self) -> Result<(), String> {
+        // Leave room for host instructions, mailbox previews and framing.
+        const HARD: usize = 104 * 1024;
+        let size = |m: &ChatMessage| m.content.len() + m.role.len() + 128;
+        let total = self.messages.iter().map(size).sum::<usize>() + self.rebuilt.len() + 160;
+        let workspace = self.workspace.clone();
+        let mut state = workspace.lock().unwrap();
+        let nodes = &mut state.fading;
+        if !nodes.due(total, HARD) {
+            return Ok(());
+        }
+        // Remove only the injected part of each Echo result. The actual result,
+        // errors and user text remain subject to normal history compaction.
+        for (index, len) in self.injections.drain(..) {
+            self.messages[index].content.drain(..len);
+        }
+        let target = nodes.target().min(HARD).saturating_sub(160);
+        self.trim_history(target.saturating_sub(nodes.protected()));
+        let history = self.messages.iter().map(size).sum::<usize>() + 160;
+        if history > HARD {
+            return Err(
+                "Current request exceeds context capacity. Send a smaller selection.".into(),
+            );
+        }
+        self.rebuilt = nodes
+            .rebuild(target.saturating_sub(history), HARD - history)?
+            .to_owned();
+        Ok(())
+    }
+
+    fn trim_history(&mut self, limit: usize) {
         let size = |m: &ChatMessage| m.content.len() + m.role.len() + 128;
         let mut bytes = self.messages.iter().map(size).sum::<usize>();
-        if bytes <= LIMIT {
+        if bytes <= limit {
             return;
         }
         let last = self.messages.len() - 1;
@@ -164,12 +216,12 @@ impl AgentSession {
             m.content
                 .push_str("\n[Older tool output shortened. Reopen if needed.]");
             bytes -= old - m.content.len();
-            if bytes <= LIMIT {
+            if bytes <= limit {
                 return;
             }
         }
         // Remove whole old turns, then oldest action/result pairs within this turn.
-        while bytes > LIMIT && self.turn_starts.len() > 1 {
+        while bytes > limit && self.turn_starts.len() > 1 {
             let end = self.turn_starts[1];
             bytes -= self.messages.drain(1..end).map(|m| size(&m)).sum::<usize>();
             self.turn_starts.remove(0);
@@ -177,12 +229,12 @@ impl AgentSession {
                 *start -= end - 1;
             }
         }
-        while bytes > LIMIT && self.messages.len() > 4 {
+        while bytes > limit && self.messages.len() > 4 {
             bytes -= self.messages.drain(2..4).map(|m| size(&m)).sum::<usize>();
         }
-        if bytes > LIMIT && self.messages.len() == 4 {
+        if bytes > limit && self.messages.len() == 4 && self.messages[3].content.len() > 512 {
             let recent = &mut self.messages[3].content;
-            let keep = recent.len().saturating_sub(bytes - LIMIT + 100);
+            let keep = recent.len().saturating_sub(bytes - limit + 100);
             let tail = recent.ceil_char_boundary(recent.len() - keep / 4);
             let head = recent.floor_char_boundary(keep / 2);
             recent.replace_range(
@@ -222,7 +274,7 @@ impl AgentSession {
             }
 
             if self.strict {
-                self.compact();
+                self.compact()?;
             }
             let stream_sink = sink.clone();
             let strict = self.strict;
@@ -268,9 +320,19 @@ impl AgentSession {
                     limit: self.max_rounds,
                 });
             }
+            // Keep the system prompt separate. File contents have user-level
+            // authority and a stable position across calls between rebuilds.
+            let prefix = !self.rebuilt.is_empty() && !self.workspace.lock().unwrap().relay;
+            if prefix {
+                self.messages
+                    .insert(1, ChatMessage::user(self.rebuilt.clone()));
+            }
             let result = self
                 .client
                 .chat(&self.messages, &cancelled, &mut on_chat_event);
+            if prefix {
+                self.messages.remove(1);
+            }
             self.messages.truncate(count);
             let response = match result {
                 Ok(resp) => resp,
@@ -381,13 +443,16 @@ impl AgentSession {
                 {
                     outcome.return_value = None;
                 }
-                feedback.push_str(&injected);
                 if outcome.cancelled || cancelled.load(Ordering::SeqCst) {
                     return Ok(StopReason::Cancelled);
                 }
                 if state.done {
                     return Ok(StopReason::EndTurn);
                 }
+                if self.strict && !injected.is_empty() {
+                    self.injections.push((self.messages.len(), injected.len()));
+                }
+                feedback.push_str(&injected);
                 drop(state);
                 if blocks.len() > 1 {
                     feedback.push_str(&format!("[Echo block {} result]\n", idx + 1));

@@ -5,6 +5,7 @@ pub mod agent;
 pub mod budget;
 pub mod context;
 pub mod echo;
+pub mod fading;
 mod frontmatter;
 pub mod mailbox;
 pub mod prompt;

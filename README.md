@@ -8,8 +8,8 @@ See [ROADMAP.md](ROADMAP.md) for the remaining milestones.
 
 Agents and people can share a file tree while keeping separate views.
 Each agent chooses which nodes to open, pin and close. The diagram shows
-the intended architecture. Automatic fading, cost-based rebuilds and
-tool discovery are planned milestones.
+the intended architecture. Echo sessions now fade older file selections when
+rebuilding. Tool discovery remains a planned milestone.
 
 ```mermaid
 flowchart LR
@@ -235,6 +235,26 @@ subscriber may disconnect and can rejoin for a fresh snapshot.
 Copyright 2026 Kosti Rytkönen and Kodama contributors. Licensed under either
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
+## Echo context reconstruction
+
+Echo keeps the prompt prefix stable between rebuilds. Closing a selection
+marks it for removal at the next rebuild. Reopening refreshes its snapshot
+and moves it to the front of the recency order. The newest selection and
+pinned decisions stay in full. Older selections fade to a short UTF-8
+excerpt, then a path, then disappear. Rebuilds use previously seen text.
+Reopen to read a changed file. The original files and stream stay intact.
+
+The standalone Echo ACP server accepts `KODAMA_CONTEXT_TOKENS=20480,12288`
+(trigger and target, shown with defaults). Library users can configure
+`AgentSession::with_context_budget`. Estimates use four bytes per token
+plus message framing. Rebuilding can happen earlier when four projected
+cached reads of closed or superseded content cost more than refilling
+the retained prefix. This estimate uses Kodama's model prices. It does
+not predict cache hits. The target is soft for pins, the current request
+and the newest selection. The history ceiling is 104 KiB before host
+instructions and mailbox previews. Echo limits pins to 48 KiB in total.
+Use short anchored ranges for large decisions.
+
 ## M3 context measurement
 
 From the repository root, run the embedded rename task at the checked-out
@@ -256,10 +276,10 @@ decoys, reopen the targets and submit a single Echo batch. The model
 updates a short task note initially and after each group of eight decoys.
 It can request up to two extra reopens during editing. Each prompt is
 limited to 32 KiB. Flat history retains closed entries and compacts to
-half capacity on overflow. The tree renders the active Kodama view and
-evicts the oldest unpinned node until it fits. This fixed eviction policy
-is specific to the experiment. Performance depends on these choices and
-on provider cache state.
+half capacity on overflow. The tree uses the same reconstruction policy
+as Echo with a 4,096 estimated token trigger and a 2,560 token target for
+this 32 KiB experiment. Append `--tree-first` last to reverse the order.
+Compare both orders since provider caching can change wall time and cost.
 
 For live measurements append `--provider /absolute/path/to/adapter`.
 Use a trusted executable that enforces a spending limit and fixes the

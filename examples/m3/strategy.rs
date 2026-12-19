@@ -16,8 +16,7 @@ pub struct Context {
     arm: Arm,
     /// Flat arm: append-only log of rendered entries and close markers.
     log: VecDeque<String>,
-    /// Tree arm: active view; `open` order is recency order.
-    view: View,
+    tree: kodama::fading::Context,
     /// Number of overflow/compaction events.
     pub rebuilds: usize,
 }
@@ -27,20 +26,19 @@ impl Context {
         Self {
             arm,
             log: VecDeque::new(),
-            view: View::default(),
+            tree: kodama::fading::Context::new(4096, 2560).unwrap(),
             rebuilds: 0,
         }
     }
 
     /// Open `path` under `root`, adding its rendered content to the context.
     pub fn open(&mut self, root: &Path, path: &str) -> Result<(), String> {
+        let mut view = View::default();
+        view.select(path, false);
+        let text = view.render(root)?;
         match self.arm {
-            Arm::Flat => {
-                let mut view = View::default();
-                view.select(path, false);
-                self.log.push_back(view.render(root)?);
-            }
-            Arm::Tree => self.view.select(path, false),
+            Arm::Flat => self.log.push_back(text),
+            Arm::Tree => self.tree.open(path, &text, false),
         }
         Ok(())
     }
@@ -49,15 +47,19 @@ impl Context {
     pub fn close(&mut self, path: &str) {
         match self.arm {
             Arm::Flat => self.log.push_back(format!("[closed] {path}\n")),
-            Arm::Tree => self.view.close(path),
+            Arm::Tree => self.tree.close(path),
         }
     }
 
     /// Render the current context, compacting on overflow past `limit`.
-    pub fn render(&mut self, root: &Path, limit: usize) -> Result<String, String> {
+    pub fn render(&mut self, _root: &Path, limit: usize) -> Result<String, String> {
         match self.arm {
             Arm::Flat => self.render_flat(limit),
-            Arm::Tree => self.render_tree(root, limit),
+            Arm::Tree => {
+                let text = self.tree.render(limit)?;
+                self.rebuilds = self.tree.rebuilds();
+                Ok(text)
+            }
         }
     }
 
@@ -75,24 +77,6 @@ impl Context {
         }
         if text.len() > limit {
             return Err(format!("single entry exceeds limit ({})", text.len()));
-        }
-        Ok(text)
-    }
-
-    fn render_tree(&mut self, root: &Path, limit: usize) -> Result<String, String> {
-        let mut text = self.view.render(root)?;
-        if text.len() <= limit {
-            return Ok(text);
-        }
-        self.rebuilds += 1;
-        // Evict least recent nodes while over limit, keeping at least one.
-        while text.len() > limit && self.view.open.len() > 1 {
-            let oldest = self.view.open[0].path.clone();
-            self.view.close(&oldest);
-            text = self.view.render(root)?;
-        }
-        if text.len() > limit {
-            return Err(format!("single node exceeds limit ({})", text.len()));
         }
         Ok(text)
     }
