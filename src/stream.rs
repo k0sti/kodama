@@ -133,7 +133,10 @@ impl Streams {
                     log.append(u["content"]["text"].as_str().unwrap_or_default(), false)?
                 }
                 Some("tool_call")
-                    if matches!(u["name"].as_str(), Some("edit" | "open" | "pin" | "read")) =>
+                    if matches!(
+                        u["name"].as_str(),
+                        Some("edit" | "create" | "open" | "pin" | "read")
+                    ) =>
                 {
                     let title = u["title"]
                         .as_str()

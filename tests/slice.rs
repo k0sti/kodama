@@ -562,3 +562,22 @@ fn echo_only_rejects_unseen_edits_and_disables_shell_and_helper_calls() {
         .count();
     assert_eq!(errors, 3);
 }
+
+#[test]
+fn echo_create_is_exclusive_and_confined() {
+    let dir = TempDir::new("create");
+    let (cfg, _) = make_echo_cfg(&dir, MockClient::new(vec![]));
+    let out = run_echo_block("create 'note.md', 'original'", &cfg);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    for name in ["note.md", "../note.md", "missing/file"] {
+        assert!(
+            run_echo_block(&format!("create '{name}', 'changed'"), &cfg)
+                .error
+                .is_some()
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(dir.0.join("note.md")).unwrap(),
+        "original"
+    );
+}

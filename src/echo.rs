@@ -484,35 +484,40 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
         });
     }
 
-    // edit(path, old_text, new_text)
-    {
+    for action in ["edit", "create"] {
         let env = env.clone();
-        prelude.add_fn("edit", move |ctx| {
+        prelude.add_fn(action, move |ctx| {
             env.check_cancelled()?;
-            let (path_str, old_text, new_text) = match ctx.args() {
-                [KValue::Str(p), KValue::Str(old), KValue::Str(new)] => (
+            let (path_str, old_text, new_text) = match (action, ctx.args()) {
+                ("edit", [KValue::Str(p), KValue::Str(old), KValue::Str(new)]) => (
                     p.as_str().to_string(),
                     old.as_str().to_string(),
                     new.as_str().to_string(),
                 ),
-                _ => {
-                    return Err(
-                        "edit expects (path: String, old_text: String, new_text: String)".into(),
-                    );
-                }
+                ("create", [KValue::Str(p), KValue::Str(new)]) => (
+                    p.as_str().to_string(),
+                    String::new(),
+                    new.as_str().to_string(),
+                ),
+                ("create", _) => return Err("create expects (path, text)".into()),
+                _ => return Err("edit expects (path, old_text, new_text)".into()),
             };
-
             let id = env.next_call_id();
             (env.on_tool)(ToolEvent::Start {
                 id: id.clone(),
-                name: "edit".to_string(),
+                name: action.to_string(),
                 kind: ToolKind::Edit,
-                title: format!("edit {path_str}"),
+                title: format!("{action} {path_str}"),
                 path: Some(path_str.clone()),
                 raw_input: json!({ "path": path_str, "old_text": old_text, "new_text": new_text }),
             });
 
-            match builtin_edit(&env, &path_str, &old_text, &new_text) {
+            let result = if action == "create" {
+                builtin_create(&env.root, &path_str, &new_text)
+            } else {
+                builtin_edit(&env, &path_str, &old_text, &new_text)
+            };
+            match result {
                 Ok((summary, diff)) => {
                     (env.on_tool)(ToolEvent::Finish {
                         id,
@@ -792,6 +797,28 @@ fn builtin_read(
     };
 
     Ok(truncate_utf8(&selected, MAX_READ_BYTES))
+}
+
+fn builtin_create(root: &Path, path: &str, text: &str) -> Result<(String, ToolDiff), String> {
+    use std::io::Write;
+    let requested = Path::new(path);
+    let name = requested.file_name().ok_or("missing filename")?;
+    let parent = requested.parent().and_then(Path::to_str).unwrap_or("");
+    let dir = resolve_existing_in_root(root, if parent.is_empty() { "." } else { parent })?;
+    let target = dir.join(name);
+    let mut file =
+        fs::File::create_new(&target).map_err(|e| format!("cannot create {path}: {e}"))?;
+    file.write_all(text.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("incomplete write to {path}: {e}"))?;
+    Ok((
+        format!("created {path}"),
+        ToolDiff {
+            path: target.to_string_lossy().into_owned(),
+            old_text: String::new(),
+            new_text: text.to_owned(),
+        },
+    ))
 }
 
 fn builtin_edit(
