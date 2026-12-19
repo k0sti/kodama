@@ -107,11 +107,33 @@ impl EchoOutcome {
 /// Only closed backtick Echo fences are actions. Track other fences as well
 /// so examples inside documentation never become separate action blocks.
 pub fn extract_echo_blocks(text: &str) -> Vec<String> {
-    let mut blocks = Vec::new();
+    parse_reply(text).scripts
+}
+
+#[derive(Default)]
+pub(crate) struct EchoReply {
+    pub scripts: Vec<String>,
+    pub file: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Fence {
+    Script,
+    File,
+    Other,
+}
+
+/// A file fence is literal data belonging to exactly one preceding Echo script.
+/// Reject malformed pairs before executing even the first command.
+pub(crate) fn parse_reply(text: &str) -> EchoReply {
+    let mut reply = EchoReply::default();
     let mut active = None;
     let mut current = String::new();
 
-    for line in text.lines() {
+    for line in text.split_inclusive('\n') {
+        if reply.file.is_some() && !line.trim().is_empty() {
+            return EchoReply::default();
+        }
         let trimmed = line.trim_start_matches(' ');
         let indent = line.len() - trimmed.len();
         let marker = trimmed.as_bytes().first().copied();
@@ -121,27 +143,44 @@ pub fn extract_echo_blocks(text: &str) -> Vec<String> {
             0
         };
         let info = trimmed[width..].trim();
-        if let Some((opening, minimum, echo)) = active {
+        if let Some((opening, minimum, kind)) = active {
             if marker == opening && width >= minimum && info.is_empty() {
-                if echo {
-                    blocks.push(std::mem::take(&mut current));
+                match kind {
+                    Fence::Script => reply.scripts.push(std::mem::take(&mut current)),
+                    Fence::File => reply.file = Some(std::mem::take(&mut current)),
+                    Fence::Other => {}
                 }
                 active = None;
-            } else if echo {
+            } else if !matches!(kind, Fence::Other) {
                 current.push_str(line);
-                current.push('\n');
             }
         } else if width >= 3 && !(marker == Some(b'`') && info.contains('`')) {
-            let echo = marker == Some(b'`')
-                && info
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|lang| lang.eq_ignore_ascii_case("echo"));
-            active = Some((marker, width, echo));
+            let language = info.split_whitespace().next().unwrap_or("");
+            let kind = if marker == Some(b'`') && language.eq_ignore_ascii_case("echo") {
+                Fence::Script
+            } else if marker == Some(b'`') && info.eq_ignore_ascii_case("file") {
+                if reply.scripts.len() != 1 || reply.file.is_some() {
+                    return EchoReply::default();
+                }
+                Fence::File
+            } else {
+                Fence::Other
+            };
+            active = Some((marker, width, kind));
         }
     }
 
-    blocks
+    let target = reply
+        .scripts
+        .iter()
+        .any(|script| script.trim_start().starts_with("target "));
+    if target != reply.file.is_some()
+        || matches!(active, Some((_, _, Fence::Script | Fence::File)))
+        || reply.file.is_some() && reply.scripts.len() != 1
+    {
+        return EchoReply::default();
+    }
+    reply
 }
 
 /// In-memory `KotoFile` capturing Koto `print` output so ACP stdout is never polluted.
@@ -241,7 +280,7 @@ impl BuiltinEnv {
 }
 
 pub fn run_echo_block(script: &str, cfg: &EchoConfig) -> EchoOutcome {
-    execute(script, cfg, None, Arc::new(|_| {}))
+    execute(script, cfg, None, Arc::new(|_| {}), None)
 }
 
 pub(crate) fn execute(
@@ -249,6 +288,7 @@ pub(crate) fn execute(
     cfg: &EchoConfig,
     workspace: Option<Arc<Mutex<Workspace>>>,
     output: Output,
+    file: Option<String>,
 ) -> EchoOutcome {
     if cfg.cancelled.load(Ordering::SeqCst) {
         return EchoOutcome {
@@ -315,7 +355,7 @@ pub(crate) fn execute(
         .workspace
         .as_ref()
         .is_some_and(|s| s.lock().unwrap().limited);
-    register_builtins(koto.prelude(), env);
+    register_builtins(koto.prelude(), env, file);
     if limited {
         let prelude = koto.prelude();
         let mut builtins = prelude.data_mut();
@@ -370,7 +410,23 @@ pub(crate) fn execute(
     }
 }
 
-fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
+fn target_args<'a>(args: &[&'a str], text: &'a str) -> Result<(&'a str, Vec<&'a str>), String> {
+    match args {
+        [mode @ ("create" | "append")] => Ok((*mode, vec![text])),
+        ["replace"] => {
+            // The existing anchor range excludes its final newline.
+            let body = text
+                .strip_suffix("\r\n")
+                .or_else(|| text.strip_suffix('\n'))
+                .unwrap_or(text);
+            Ok(("replace", vec![body]))
+        }
+        [mode @ ("insert_before" | "insert_after"), anchor] => Ok((*mode, vec![*anchor, text])),
+        _ => Err("target expects path, mode and a unique anchor only for insertions".into()),
+    }
+}
+
+fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
     if let Some(workspace) = &env.workspace {
         let mail = {
             let state = workspace.lock().unwrap();
@@ -576,7 +632,9 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
         });
     }
 
+    let mut file = file;
     for action in [
+        "target",
         "edit",
         "create",
         "set",
@@ -586,6 +644,11 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
         "replace",
         "find_lines",
     ] {
+        let payload = Mutex::new(if action == "target" {
+            file.take()
+        } else {
+            None
+        });
         let env = env.clone();
         prelude.add_fn(action, move |ctx| {
             env.check_cancelled()?;
@@ -600,6 +663,17 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
                 })
                 .collect::<koto::runtime::Result<Vec<_>>>()?;
             let path = path.as_str();
+            let contents;
+            let (action, args) = if action == "target" {
+                contents = payload.lock().unwrap().take().ok_or_else(|| {
+                    koto::runtime::Error::from(
+                        "target requires a single file fence in the same response",
+                    )
+                })?;
+                target_args(&args, &contents).map_err(koto::runtime::Error::from)?
+            } else {
+                (action, args)
+            };
             let id = env.next_call_id();
             let search = action == "find_lines";
             (env.on_tool)(ToolEvent::Start {

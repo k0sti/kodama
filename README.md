@@ -133,6 +133,32 @@ files before editing them again. Loading never runs archived code or
 restores credentials, file snapshots, or live peer queues. Streams over
 16 MiB are excluded. Saving is opt-in for the standalone CLI.
 
+## Writing literal source with Echo
+
+Use one `target` call followed by one `file` fence in the same model response.
+For example, after opening `src/lib.rs`, replace a function like this.
+
+````markdown
+```echo
+target 'src/lib.rs#fn greet', 'replace'
+```
+```file
+fn greet(name: &str) {
+    println!("Hello, {name}");
+}
+```
+````
+
+The payload is literal, including quotes, backslashes and indentation. Use a
+wider file fence around Markdown that contains triple backticks. The target
+expires after one use. Incomplete pairs and truncated replies are rejected
+before execution. Check the result in the next round.
+
+`create` and `append` keep the payload's final newline. `replace` uses an
+anchor and preserves the original boundary newline. `insert_before` and
+`insert_after` take a third argument containing a unique anchor string.
+All modes reuse the ordinary file operations and their version checks.
+
 ## Editing Markdown fields
 
 After opening or reading a Markdown file, use

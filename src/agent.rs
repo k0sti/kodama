@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::budget::BudgetSnapshot;
-use crate::echo::{EchoConfig, ToolEvent, ToolSink, Workspace, execute, extract_echo_blocks};
+use crate::echo::{EchoConfig, ToolEvent, ToolSink, Workspace, execute, parse_reply};
 use crate::prompt::system_prompt;
 use crate::together::{ChatClient, ChatError, ChatEvent, ChatMessage};
 
@@ -216,6 +216,24 @@ impl AgentSession {
             if let Some(text) = preview {
                 self.messages.push(ChatMessage::user(text));
             }
+            // Keep turn-local reminders out of future turns and the saved transcript.
+            if self.strict && round > 0 {
+                let reminder = match self.max_rounds - round {
+                    1 => Some(
+                        "Last round. Use finish to report verified progress, incomplete work and any blocker. No more tool calls.",
+                    ),
+                    3 => Some(
+                        "Three rounds left including this one. Reserve the last for finish. Verify any edits.",
+                    ),
+                    _ if round == 4 => Some(
+                        "Four rounds used. Check the original request. Avoid scanning adjacent ranges when find_lines can locate the relevant code. If blocked, report the blocker.",
+                    ),
+                    _ => None,
+                };
+                if let Some(text) = reminder {
+                    self.messages.push(ChatMessage::user(text));
+                }
+            }
             let result = self
                 .client
                 .chat(&self.messages, &cancelled, &mut on_chat_event);
@@ -241,11 +259,13 @@ impl AgentSession {
                 .push(ChatMessage::assistant(assistant_text.clone()));
 
             // Even a closed fence may be just the first action of a truncated answer.
-            let blocks = if response.truncated {
-                Vec::new()
+            let reply = if response.truncated {
+                Default::default()
             } else {
-                extract_echo_blocks(&assistant_text)
+                parse_reply(&assistant_text)
             };
+            let blocks = reply.scripts;
+            let mut file = reply.file;
             if response.truncated && !self.strict {
                 self.messages.pop();
                 sink(LoopEvent::TextChunk(
@@ -304,6 +324,7 @@ impl AgentSession {
                     &echo_cfg,
                     Some(self.workspace.clone()),
                     Arc::new(move |text| output(LoopEvent::TextChunk(text))),
+                    file.take(),
                 );
                 let mut state = self.workspace.lock().unwrap();
                 let injected = std::mem::take(&mut state.injected);
@@ -340,7 +361,7 @@ impl AgentSession {
                         sink(LoopEvent::TextChunk("Stopped after the same Echo script failed three times before calling a tool. Earlier edits may already be saved.".into()));
                         return Ok(StopReason::MaxTurnRequests);
                     }
-                    feedback.push_str("\nSimplify the script. For source code use Koto raw strings such as r#'fn example() {}'# with literal braces and real line breaks. Never insert placeholders. Reopen the affected lines before retrying an edit.\n");
+                    feedback.push_str("\nSimplify the script. For literal braces use target with a file fence, or a Koto raw string. Never insert placeholders. Reopen the affected lines before retrying an edit.\n");
                 } else {
                     script_failures = 0;
                 }

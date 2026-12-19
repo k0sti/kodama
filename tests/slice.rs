@@ -938,3 +938,93 @@ fn repeated_script_errors_stop_before_round_limit() {
     assert_eq!(calls.len(), 3);
     assert!(calls[1].last().unwrap().content.contains("literal braces"));
 }
+
+#[test]
+fn target_creates_rust() {
+    let dir = run_target_test("demo.rs", "fn main() {}\n");
+    assert_eq!(
+        fs::read_to_string(dir.0.join("demo.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+}
+
+fn run_target_test(name: &str, body: &str) -> TempDir {
+    let response = format!("```echo\ntarget '{name}', 'create'\n```\n````file\n{body}````");
+    target_turn(&[&response])
+}
+
+fn target_turn(replies: &[&str]) -> TempDir {
+    use kodama::agent::AgentSession;
+    let dir = TempDir::new("literal");
+    let mut replies = replies.to_vec();
+    replies.push("```echo\nfinish 'ok'\n```");
+    let client = MockClient::new(replies);
+    let mut session = AgentSession::new(dir.0.clone(), client).echo_only();
+    session
+        .run_turn("write", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+        .unwrap();
+    dir
+}
+
+#[test]
+fn target_preserves_literal_nested_fences_and_crlf() {
+    let body = "```echo\r\ncreate 'oops', 'no'\r\n```\r\nλ {x} \\t\r\n";
+    let dir = run_target_test("doc.md", body);
+    assert_eq!(fs::read_to_string(dir.0.join("doc.md")).unwrap(), body);
+    assert!(!dir.0.join("oops").exists());
+}
+
+#[test]
+fn target_rejects_bad_pairs_and_truncation() {
+    let script = "```echo\ntarget 'x', 'create'\n```";
+    for tail in [
+        "",
+        "\n```file\npartial",
+        "\n```file\nfirst\n```\n```file\nsecond\n```",
+        "\n```file\npartial\n```\n[ mock ]",
+        "\n```file\npartial\n```\n[mock-length]",
+    ] {
+        let dir = target_turn(&[&format!("{script}{tail}")]);
+        assert!(!dir.0.join("x").exists());
+    }
+}
+
+#[test]
+fn target_is_single_use_and_reuses_versioned_edits() {
+    let dir = target_turn(&[
+        "```echo\ntarget 'x', 'create'\ntarget 'leak', 'create'\n```\n```file\none\n```",
+        "```echo\ntarget 'x', 'append'\n```\n```file\ntwo\n```",
+        "```echo\ntarget 'x#L1', 'replace'\n```\n```file\nONE\n```",
+        "```echo\ntarget 'x', 'insert_before', 'two'\n```\n```file\nmiddle\n```",
+        "```echo\ntarget 'other', 'create'\n```",
+    ]);
+    assert_eq!(
+        fs::read_to_string(dir.0.join("x")).unwrap(),
+        "ONE\nmiddle\ntwo\n"
+    );
+    for name in ["leak", "other"] {
+        assert!(!dir.0.join(name).exists());
+    }
+}
+
+#[test]
+fn round_warning_expires_after_finish() {
+    use kodama::agent::AgentSession;
+    let dir = TempDir::new("rounds");
+    let mock = MockClient::new(vec![
+        "```echo\nprint 'ok'\n```",
+        "```echo\nfinish 'done'\n```",
+        "```echo\nfinish 'next'\n```",
+    ]);
+    let mut session = AgentSession::new(dir.0.clone(), mock.clone())
+        .echo_only()
+        .with_max_rounds(2);
+    for text in ["first", "second"] {
+        session
+            .run_turn(text, Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+            .unwrap();
+    }
+    let seen = mock.seen_messages.lock().unwrap();
+    assert!(seen[1].last().unwrap().content.contains("Last round"));
+    assert!(!seen[2].iter().any(|m| m.content.contains("Last round")));
+}
