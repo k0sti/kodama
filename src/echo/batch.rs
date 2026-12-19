@@ -46,7 +46,7 @@ pub(super) fn register(prelude: &KMap, env: BuiltinEnv) {
             path: None,
             raw_input: json!({"paths":paths}),
         });
-        match run(&env, &edits) {
+        match run(&env.root, &edits, env.workspace.as_deref(), &env.cancelled) {
             Ok(diffs) => {
                 let output = format!(
                     "batch completed ({} edits, {} files)",
@@ -73,11 +73,46 @@ pub(super) fn register(prelude: &KMap, env: BuiltinEnv) {
     });
 }
 
-fn run(env: &BuiltinEnv, edits: &[(&str, &str, &str)]) -> Result<Vec<ToolDiff>, String> {
+/// Replace complete files in one Echo batch. Each tuple supplies a relative
+/// path, the exact nonempty contents last read, and the proposed contents.
+/// The same staging and rollback limits as the Echo batch tool apply.
+pub fn replace_files(root: &Path, edits: &[(&str, &str, &str)]) -> Result<Vec<ToolDiff>, String> {
+    if edits.is_empty() || edits.len() > LIMIT {
+        return Err("expected 1–64 files".into());
+    }
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let mut state = super::Workspace::default();
+    let mut remaining = BYTE_LIMIT;
+    for &(path, old, _) in edits {
+        remaining = remaining
+            .checked_sub(old.len())
+            .ok_or("batch exceeds 8 MiB")?;
+        if Path::new(path).is_absolute() {
+            return Err("expected relative file path".into());
+        }
+        let path = resolve_existing_in_root(&root, path)?;
+        if old.is_empty() || state.versions.insert(path, old.into()).is_some() {
+            return Err("invalid or duplicate snapshot".into());
+        }
+    }
+    run(
+        &root,
+        edits,
+        Some(&std::sync::Mutex::new(state)),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+fn run(
+    root: &Path,
+    edits: &[(&str, &str, &str)],
+    workspace: Option<&std::sync::Mutex<super::Workspace>>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<ToolDiff>, String> {
     let mut groups = BTreeMap::new();
     let mut remaining = BYTE_LIMIT;
     for &(name, old, new) in edits {
-        let path = resolve_existing_in_root(&env.root, name)?;
+        let path = resolve_existing_in_root(root, name)?;
         remaining = remaining
             .checked_sub(new.len())
             .ok_or("batch exceeds 8 MiB")?;
@@ -85,11 +120,11 @@ fn run(env: &BuiltinEnv, edits: &[(&str, &str, &str)]) -> Result<Vec<ToolDiff>, 
     }
     let mut files = Vec::new();
     for (path, pairs) in groups {
-        let name = path.strip_prefix(&env.root).unwrap().display().to_string();
+        let name = path.strip_prefix(root).unwrap().display().to_string();
         let plan = (|| -> Result<_, String> {
             let (lock, old) = snapshot(&path, remaining).map_err(|e| e.to_string())?;
             remaining -= old.len();
-            if let Some(workspace) = &env.workspace {
+            if let Some(workspace) = workspace {
                 let state = workspace.lock().unwrap();
                 let seen = state
                     .versions
@@ -115,13 +150,13 @@ fn run(env: &BuiltinEnv, edits: &[(&str, &str, &str)]) -> Result<Vec<ToolDiff>, 
         files.push(plan);
     }
     commit(&files, |_| {
-        if env.cancelled.load(Ordering::SeqCst) {
+        if cancelled.load(Ordering::SeqCst) {
             Err(io::Error::other("cancelled"))
         } else {
             Ok(())
         }
     })?;
-    if let Some(workspace) = &env.workspace {
+    if let Some(workspace) = workspace {
         let mut state = workspace.lock().unwrap();
         for f in &files {
             state.versions.insert(f.path.clone(), f.new.clone());

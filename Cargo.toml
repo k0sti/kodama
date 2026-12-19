@@ -17,3 +17,7 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 syn = { version = "2", features = ["full", "visit"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
+
+[[example]]
+name = "m3"
+test = true

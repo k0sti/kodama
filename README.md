@@ -234,3 +234,38 @@ subscriber may disconnect and can rejoin for a fresh snapshot.
 
 Copyright 2026 Kosti Rytkönen and Kodama contributors. Licensed under either
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+## M3 context measurement
+
+From the repository root, run the embedded rename task at the checked-out
+revision. The default provider is scripted and works offline once Cargo
+dependencies are available.
+
+```sh
+cargo run --locked --example m3 -- rename "$(git rev-parse HEAD)"
+```
+
+Each JSON line reports one arm, including rebuilds, prompt bytes, mandatory
+and additional reopens, the changed paths and exact before/after text.
+Offline usage and timing are null. A failed arm produces a failing exit
+status. Both disposable Rust crates must match the expected file set and
+bytes before the harness compiles and runs their tests.
+
+Both arms review the same two Rust files, close them, open sixteen 8 KiB
+decoys, reopen the targets and submit a single Echo batch. The model
+updates a short task note initially and after each group of eight decoys.
+It can request up to two extra reopens during editing. Each prompt is
+limited to 32 KiB. Flat history retains closed entries and compacts to
+half capacity on overflow. The tree renders the active Kodama view and
+evicts the oldest unpinned node until it fits. This fixed eviction policy
+is specific to the experiment. Performance depends on these choices and
+on provider cache state.
+
+For live measurements append `--provider /absolute/path/to/adapter`.
+Use a trusted executable that enforces a spending limit and fixes the
+same model, sampling parameters and generation limit for both arms.
+The adapter receives a UTF-8 prompt on stdin per call and returns a JSON
+object with a string `text` and a `usage` object containing integer
+`cached`, `uncached`, `output` token counts and `nano_usd` cost. Keep
+credentials in the adapter. Live wall time includes adapter startup,
+fixture creation, model calls, verification and cleanup.

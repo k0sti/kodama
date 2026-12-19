@@ -1,3 +1,4 @@
+pub use batch::replace_files;
 mod batch;
 use crate::context::{Node, View};
 use std::collections::HashMap;

@@ -71,7 +71,8 @@ pub fn write_fixture(root: &Path) -> std::io::Result<()> {
 }
 
 /// Apply the expected rename to both Rust targets.
-pub fn apply_expected_rename(root: &Path) -> std::io::Result<()> {
+#[cfg(test)]
+fn apply_expected_rename(root: &Path) -> std::io::Result<()> {
     for rel in ["src/echo.rs", "src/echo/batch.rs"] {
         let p = root.join(rel);
         let s = fs::read_to_string(&p)?;
@@ -124,6 +125,7 @@ pub fn validate_exact(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn temp_root(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
