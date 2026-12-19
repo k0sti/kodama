@@ -150,6 +150,7 @@ impl AgentSession {
         self.turn_starts.push(self.messages.len());
         self.messages.push(ChatMessage::user(user_prompt));
 
+        let mut incomplete = false;
         for round in 0..self.max_rounds {
             if cancelled.load(Ordering::SeqCst) {
                 return Ok(StopReason::Cancelled);
@@ -196,8 +197,17 @@ impl AgentSession {
 
             let blocks = extract_echo_blocks(&assistant_text);
             if blocks.is_empty() && self.strict {
+                self.messages.pop();
+                if incomplete {
+                    sink(LoopEvent::TextChunk(
+                        "Stopped after two incomplete Echo responses. Retry with smaller edits."
+                            .into(),
+                    ));
+                    return Ok(StopReason::MaxTurnRequests);
+                }
+                incomplete = true;
                 self.messages.push(ChatMessage::user(
-                    "Return a fenced echo block. Use finish with the answer to end this turn.",
+                    "No complete Echo block. Return one closed fenced echo block under 500 tokens. Create a small file then append in later rounds. Use finish for a plain answer.",
                 ));
                 continue;
             }
@@ -205,6 +215,7 @@ impl AgentSession {
                 return Ok(StopReason::EndTurn);
             }
 
+            incomplete = false;
             let tool_sink: ToolSink = {
                 let sink = sink.clone();
                 Arc::new(move |ev| sink(LoopEvent::Tool(ev)))

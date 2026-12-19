@@ -484,38 +484,48 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
         });
     }
 
-    for action in ["edit", "create"] {
+    for action in [
+        "edit",
+        "create",
+        "append",
+        "insert_before",
+        "insert_after",
+        "replace",
+        "find_lines",
+    ] {
         let env = env.clone();
         prelude.add_fn(action, move |ctx| {
             env.check_cancelled()?;
-            let (path_str, old_text, new_text) = match (action, ctx.args()) {
-                ("edit", [KValue::Str(p), KValue::Str(old), KValue::Str(new)]) => (
-                    p.as_str().to_string(),
-                    old.as_str().to_string(),
-                    new.as_str().to_string(),
-                ),
-                ("create", [KValue::Str(p), KValue::Str(new)]) => (
-                    p.as_str().to_string(),
-                    String::new(),
-                    new.as_str().to_string(),
-                ),
-                ("create", _) => return Err("create expects (path, text)".into()),
-                _ => return Err("edit expects (path, old_text, new_text)".into()),
+            let [KValue::Str(path), rest @ ..] = ctx.args() else {
+                return Err("expected a file path and strings".into());
             };
+            let args = rest
+                .iter()
+                .map(|arg| match arg {
+                    KValue::Str(s) => Ok(s.as_str()),
+                    _ => Err(koto::runtime::Error::from("expected string arguments")),
+                })
+                .collect::<koto::runtime::Result<Vec<_>>>()?;
+            let path = path.as_str();
             let id = env.next_call_id();
+            let search = action == "find_lines";
             (env.on_tool)(ToolEvent::Start {
                 id: id.clone(),
                 name: action.to_string(),
-                kind: ToolKind::Edit,
-                title: format!("{action} {path_str}"),
-                path: Some(path_str.clone()),
-                raw_input: json!({ "path": path_str, "old_text": old_text, "new_text": new_text }),
+                kind: if search {
+                    ToolKind::Read
+                } else {
+                    ToolKind::Edit
+                },
+                title: format!("{action} {path}"),
+                path: Some(path.to_string()),
+                raw_input: json!({"path":path}),
             });
-
-            let result = if action == "create" {
-                builtin_create(&env.root, &path_str, &new_text)
-            } else {
-                builtin_edit(&env, &path_str, &old_text, &new_text)
+            let result = match (action, args.as_slice()) {
+                ("find_lines", [needle]) => find_lines(&env, path, needle).map(|s| (s, None)),
+                ("create", [text]) => builtin_create(&env, path, text).map(|(s, d)| (s, Some(d))),
+                ("create" | "find_lines", _) => Err(format!("{action} expects (path, text)")),
+                _ => builtin_edit(&env, path, action, &args).map(|(s, d)| (s, Some(d))),
             };
             match result {
                 Ok((summary, diff)) => {
@@ -523,7 +533,7 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
                         id,
                         ok: true,
                         output: summary.clone(),
-                        diff: Some(diff),
+                        diff,
                     });
                     Ok(KValue::Str(summary.into()))
                 }
@@ -799,18 +809,20 @@ fn builtin_read(
     Ok(truncate_utf8(&selected, MAX_READ_BYTES))
 }
 
-fn builtin_create(root: &Path, path: &str, text: &str) -> Result<(String, ToolDiff), String> {
-    use std::io::Write;
+fn builtin_create(env: &BuiltinEnv, path: &str, text: &str) -> Result<(String, ToolDiff), String> {
     let requested = Path::new(path);
     let name = requested.file_name().ok_or("missing filename")?;
     let parent = requested.parent().and_then(Path::to_str).unwrap_or("");
-    let dir = resolve_existing_in_root(root, if parent.is_empty() { "." } else { parent })?;
+    let dir = resolve_existing_in_root(&env.root, if parent.is_empty() { "." } else { parent })?;
     let target = dir.join(name);
-    let mut file =
-        fs::File::create_new(&target).map_err(|e| format!("cannot create {path}: {e}"))?;
-    file.write_all(text.as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(|e| format!("incomplete write to {path}: {e}"))?;
+    publish(&target, None, text).map_err(|e| format!("cannot create {path}: {e}"))?;
+    if let Some(state) = &env.workspace {
+        state
+            .lock()
+            .unwrap()
+            .versions
+            .insert(target.clone(), text.to_owned());
+    }
     Ok((
         format!("created {path}"),
         ToolDiff {
@@ -821,16 +833,65 @@ fn builtin_create(root: &Path, path: &str, text: &str) -> Result<(String, ToolDi
     ))
 }
 
+fn find_lines(env: &BuiltinEnv, path: &str, needle: &str) -> Result<String, String> {
+    if needle.is_empty() {
+        return Err("empty search".into());
+    }
+    let target = resolve_existing_in_root(&env.root, path)?;
+    if !target.is_file() {
+        return Err("expected regular file".into());
+    }
+    let text = fs::read_to_string(&target).map_err(|e| e.to_string())?;
+    let mut result = String::new();
+    let mut count = 0;
+    for (idx, line) in text.lines().enumerate() {
+        if let Some(pos) = line.find(needle) {
+            count += 1;
+            if count <= 16 {
+                let start = line.ceil_char_boundary(pos.saturating_sub(72));
+                let stop = line.floor_char_boundary((start + 210).min(line.len()));
+                result.push_str(&format!("{}: {}\n", idx + 1, &line[start..stop]));
+            }
+        }
+    }
+    if let Some(state) = &env.workspace {
+        state.lock().unwrap().versions.insert(target, text);
+    }
+    Ok(format!("{count} matching lines (first 16)\n{result}"))
+}
+
+fn unique(text: &str, needle: &str) -> Result<std::ops::Range<usize>, String> {
+    if needle.is_empty() {
+        return Err("edit failed: old_text must not be empty".into());
+    }
+    let start = text.find(needle).ok_or("edit failed: old_text not found")?;
+    if text.rfind(needle) != Some(start) {
+        return Err(format!(
+            "edit failed: old_text matched {} times; provide unique context",
+            text.matches(needle).count().max(2)
+        ));
+    }
+    Ok(start..start + needle.len())
+}
+
 fn builtin_edit(
     env: &BuiltinEnv,
     path_str: &str,
-    old_text: &str,
-    new_text: &str,
+    action: &str,
+    args: &[&str],
 ) -> Result<(String, ToolDiff), String> {
-    if old_text.is_empty() {
-        return Err("edit failed: old_text must not be empty".to_string());
+    let (path, anchor) = if action == "replace" {
+        let (p, a) = path_str
+            .split_once('#')
+            .ok_or("replace expects path#anchor")?;
+        (p, Some(a))
+    } else {
+        (path_str, None)
+    };
+    let target = resolve_existing_in_root(&env.root, path)?;
+    if !target.is_file() {
+        return Err("expected regular file".into());
     }
-    let target = resolve_existing_in_root(&env.root, path_str)?;
     let lock = fs::File::open(&target).map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|e| format!("file busy: {e}"))?;
     let original =
@@ -846,19 +907,52 @@ fn builtin_edit(
             return Err(format!("stale file {path_str}, reopen it before editing"));
         }
     }
-    let matches = original.matches(old_text).count();
-    if matches == 0 {
-        return Err(format!("edit failed: old_text not found in {path_str}"));
+    let mut changes = Vec::new();
+    match (action, args) {
+        ("edit", pairs)
+            if !pairs.is_empty() && pairs.len() <= 128 && pairs.len().is_multiple_of(2) =>
+        {
+            for pair in pairs.as_chunks::<2>().0 {
+                changes.push((unique(&original, pair[0])?, pair[1]));
+            }
+        }
+        ("append", [text]) => changes.push((original.len()..original.len(), *text)),
+        ("insert_before" | "insert_after", [needle, text]) => {
+            let r = unique(&original, needle)?;
+            let pos = if action == "insert_before" {
+                r.start
+            } else {
+                r.end
+            };
+            changes.push((pos..pos, *text));
+        }
+        ("replace", [text]) => {
+            let range = crate::context::section_range(
+                &original,
+                anchor.unwrap(),
+                target.extension().and_then(|e| e.to_str()),
+            )?;
+            changes.push((range, *text));
+        }
+        _ => return Err(format!("invalid arguments for {action}")),
     }
-    if matches > 1 {
-        return Err(format!(
-            "edit failed: old_text matched {matches} times in {path_str}; provide more context for a unique match"
-        ));
+    changes.sort_by_key(|(r, _)| r.start);
+    if changes.windows(2).any(|w| w[0].0.end > w[1].0.start) {
+        return Err("overlapping edits".into());
     }
-
-    let updated = original.replacen(old_text, new_text, 1);
-    publish(&target, &original, &updated)
-        .map_err(|e| format!("failed to write {path_str}: {e}"))?;
+    let mut updated = original.clone();
+    for (range, text) in changes.iter().rev() {
+        updated.replace_range(range.clone(), text);
+    }
+    let summary = format!(
+        "{action} {path_str} ({} changes, {} bytes)",
+        changes.len(),
+        updated.len()
+    );
+    if updated != original {
+        publish(&target, Some(&original), &updated)
+            .map_err(|e| format!("failed to write {path_str}: {e}"))?;
+    }
     if let Some(state) = &env.workspace {
         state
             .lock()
@@ -867,9 +961,6 @@ fn builtin_edit(
             .insert(target.clone(), updated.clone());
     }
 
-    let old_lines = old_text.lines().count();
-    let new_lines = new_text.lines().count();
-    let summary = format!("edited {path_str} ({old_lines} -> {new_lines} lines)");
     let diff = ToolDiff {
         path: target.to_string_lossy().to_string(),
         old_text: original,
@@ -880,7 +971,7 @@ fn builtin_edit(
 
 // Cooperating writers lock the file. Recheck before atomic publication to
 // catch changes by editors that don't take the advisory lock.
-fn publish(path: &Path, expected: &str, content: &str) -> std::io::Result<()> {
+fn publish(path: &Path, expected: Option<&str>, content: &str) -> std::io::Result<()> {
     use std::io::{Error, Write};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let temp = path.with_file_name(format!(
@@ -890,9 +981,17 @@ fn publish(path: &Path, expected: &str, content: &str) -> std::io::Result<()> {
     ));
     let mut file = fs::File::create_new(&temp)?;
     let result = (|| {
-        file.set_permissions(fs::metadata(path)?.permissions())?;
+        if expected.is_some() {
+            file.set_permissions(fs::metadata(path)?.permissions())?;
+        }
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
+        let Some(expected) = expected else {
+            // Publish only complete bytes, refusing to clobber any existing destination.
+            fs::hard_link(&temp, path)?;
+            let _ = fs::remove_file(&temp);
+            return Ok(());
+        };
         if fs::read_to_string(path)? != expected {
             return Err(Error::other("stale file"));
         }

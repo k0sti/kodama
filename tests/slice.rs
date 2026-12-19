@@ -634,3 +634,95 @@ fn long_threads_keep_latest_request_and_include_opened_text_once() {
             .contains("Large tool result shortened")
     );
 }
+
+#[test]
+fn incremental_edits_are_atomic_and_anchored() {
+    let dir = TempDir::new("incremental");
+    let (cfg, _) = make_echo_cfg(&dir, MockClient::new(vec![]));
+    let run = |script| {
+        let out = run_echo_block(script, &cfg);
+        assert!(out.error.is_none(), "{script}: {:?}", out.error);
+        out
+    };
+    run("create 'a.md', 'a'");
+    run("append 'a.md', 'b'");
+    run("insert_before 'a.md', 'a', '1'");
+    run("insert_after 'a.md', 'b', '2'");
+    run("edit 'a.md', 'a','b','b','a'");
+    let file = dir.0.join("a.md");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "1ba2");
+    for s in [
+        "edit 'a.md','1','x','oops','y'",
+        "edit 'a.md','1b','x','ba','y'",
+        "replace 'a.md#L0','bad'",
+        "append '../a.md', 'bad'",
+    ] {
+        assert!(run_echo_block(s, &cfg).error.is_some());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "1ba2");
+    }
+    fs::write(&file, "# Plan\r\nnow\r\n# Later\r\nnow\r\n").unwrap();
+    run("replace 'a.md#L4', 'then'");
+    run("replace 'a.md#Plan', \"# Plan\\r\\nready\"");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "# Plan\r\nready\r\n# Later\r\nthen\r\n"
+    );
+    let rust = dir.0.join("a.rs");
+    fs::write(&rust, "// Å\nfn one() {}\nfn two() {}\n").unwrap();
+    run("replace 'a.rs#fn one', r'fn updated() {}'");
+    assert_eq!(
+        fs::read_to_string(&rust).unwrap(),
+        "// Å\nfn updated() {}\nfn two() {}\n"
+    );
+    assert!(
+        run("find_lines 'a.rs', 'updated'")
+            .return_value
+            .unwrap()
+            .contains("2: fn updated")
+    );
+}
+
+#[test]
+fn created_files_can_be_extended_and_concurrent_changes_survive() {
+    use kodama::agent::AgentSession;
+    let dir = TempDir::new("append");
+    let mock = MockClient::new(vec![
+        "```echo\ncreate 'x', 'first'\nappend 'x', ' second'\nfinish 'ok'\n```",
+        "```echo\nappend 'x', ' lost'\n```",
+        "```echo\nfinish 'stale'\n```",
+    ]);
+    let mut session = AgentSession::new(dir.0.clone(), mock).echo_only();
+    let mut run = || {
+        session
+            .run_turn("edit", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+            .unwrap()
+    };
+    run();
+    let path = dir.0.join("x");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "first second");
+    fs::write(&path, "concurrent").unwrap();
+    run();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "concurrent");
+    assert!(
+        session
+            .messages()
+            .iter()
+            .any(|m| m.content.contains("stale file"))
+    );
+}
+
+#[test]
+fn incomplete_scripts_do_not_loop_or_execute() {
+    use kodama::agent::{AgentSession, StopReason};
+    let dir = TempDir::new("unfinished");
+    let mock = MockClient::new(vec!["```echo\ncreate 'x', 'bad'"; 3]);
+    let mut session = AgentSession::new(dir.0.clone(), mock.clone()).echo_only();
+    assert_eq!(
+        session
+            .run_turn("write", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+            .unwrap(),
+        StopReason::MaxTurnRequests
+    );
+    assert_eq!(mock.seen_messages.lock().unwrap().len(), 2);
+    assert!(!dir.0.join("x").exists());
+}

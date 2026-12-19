@@ -170,7 +170,18 @@ impl Streams {
                 Some("tool_call")
                     if matches!(
                         u["name"].as_str(),
-                        Some("edit" | "create" | "open" | "pin" | "read")
+                        Some(
+                            "edit"
+                                | "create"
+                                | "append"
+                                | "insert_before"
+                                | "insert_after"
+                                | "replace"
+                                | "find_lines"
+                                | "open"
+                                | "pin"
+                                | "read"
+                        )
                     ) =>
                 {
                     let title = u["title"]

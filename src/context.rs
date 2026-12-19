@@ -171,14 +171,31 @@ fn list(root: &Path, dir: &Path, depth: usize, rows: &mut Vec<String>) -> Result
 }
 
 fn section(source: &str, anchor: &str, ext: Option<&str>) -> Result<String, String> {
+    Ok(source[section_range(source, anchor, ext)?].to_string())
+}
+
+pub(crate) fn section_range(
+    source: &str,
+    anchor: &str,
+    ext: Option<&str>,
+) -> Result<std::ops::Range<usize>, String> {
     let lines: Vec<_> = source.lines().collect();
-    if let Some((a, b)) = anchor.strip_prefix('L').and_then(|s| s.split_once('-'))
-        && let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>())
-    {
-        if a == 0 || b < a || b > lines.len() {
-            return Err("invalid line range".into());
+    let mut offsets = vec![0];
+    for line in source.split_inclusive('\n') {
+        offsets.push(offsets.last().unwrap() + line.len());
+    }
+    let range = |start: usize, end: usize| {
+        let last = offsets[end - 1];
+        offsets[start]..last + lines[end - 1].len()
+    };
+    if let Some(raw) = anchor.strip_prefix('L') {
+        let (a, b) = raw.split_once('-').unwrap_or((raw, raw));
+        if let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) {
+            if a == 0 || b < a || b > lines.len() {
+                return Err(format!("invalid line range ({} lines)", lines.len()));
+            }
+            return Ok(range(a - 1, b));
         }
-        return Ok(lines[a - 1..b].join("\n"));
     }
     if ext == Some("rs") {
         let name = anchor.strip_prefix("fn ").ok_or("expected fn NAME")?;
@@ -191,9 +208,13 @@ fn section(source: &str, anchor: &str, ext: Option<&str>) -> Result<String, Stri
         let [span] = functions.spans.as_slice() else {
             return Err("missing or ambiguous function".into());
         };
-        return span
-            .source_text()
-            .ok_or("function source unavailable".into());
+        let bytes = span.byte_range();
+        if source.get(bytes.clone()).is_none()
+            || source.get(bytes.clone()) != span.source_text().as_deref()
+        {
+            return Err("function source unavailable".into());
+        }
+        return Ok(bytes);
     }
     if !matches!(ext, Some("md" | "markdown")) {
         return Err("expected #Lstart-end".into());
@@ -234,7 +255,7 @@ fn section(source: &str, anchor: &str, ext: Option<&str>) -> Result<String, Stri
         .iter()
         .find(|h| h.0 > start && h.1 <= level)
         .map_or(lines.len(), |h| h.0);
-    Ok(lines[start..end].join("\n"))
+    Ok(range(start, end))
 }
 
 struct Functions<'a> {
