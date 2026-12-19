@@ -266,17 +266,17 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
                         let setup = if let Some(history) = &writer.history {
                             let mut h = history.lock().unwrap();
                             if loading {
-                                h.load(requested, &params.cwd)
-                                    .map(|turns| (requested.to_string(), turns))
+                                h.load_snapshot(requested, &params.cwd)
+                                    .map(|(turns, changed)| (requested.to_string(), turns, changed))
                             } else {
-                                h.reserve(&params.cwd).map(|key| (key, vec![]))
+                                h.reserve(&params.cwd).map(|key| (key, vec![], false))
                             }
                         } else if loading {
                             Err(std::io::Error::other("history is disabled"))
                         } else {
-                            Ok((format!("kodama-session-{num}"), vec![]))
+                            Ok((format!("kodama-session-{num}"), vec![], false))
                         };
-                        let (session_id, turns) = match setup {
+                        let (session_id, turns, changed) = match setup {
                             Ok(pair) => pair,
                             Err(e) => {
                                 writer.send_error(id, -32602, e.to_string());
@@ -296,7 +296,11 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
                             }
                             writer.send_result(id, json!({}));
                         };
-                        if loading && sessions.lock().unwrap().contains_key(&session_id) {
+                        let existing = sessions.lock().unwrap().get(&session_id).cloned();
+                        if loading && let Some(slot) = existing {
+                            if changed {
+                                slot.agent.lock().unwrap().refresh(&turns);
+                            }
                             replay(id);
                             continue;
                         }

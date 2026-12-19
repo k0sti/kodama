@@ -125,7 +125,9 @@ worker. Use a separate directory for each trust boundary.
 The first prompt creates a Markdown stream. The session ID stays stable
 across restarts. Listing supports an absolute `cwd` filter and pages of 50
 sessions. A host can use `with_legacy_cwd` to associate older streams with
-a project. Only one server can hold a writable session at a time.
+a project. Multiple windows can open an idle conversation. Each turn
+locks the stream until the final receipt. If another window has added
+messages, reopen the thread before sending to refresh its history.
 
 Loading replays visible messages and recorded action receipts before the
 ACP response. The model receives up to 48 KiB of recent dialogue. Reopen

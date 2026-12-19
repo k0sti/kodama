@@ -94,6 +94,19 @@ impl AgentSession {
         self
     }
 
+    pub(crate) fn refresh(&mut self, turns: &[crate::stream::Turn]) {
+        self.messages.truncate(1);
+        self.turn_starts.clear();
+        {
+            let mut state = self.workspace.lock().unwrap();
+            let mail = state.mail.take();
+            *state = Default::default();
+            state.mail = mail;
+            state.limited = self.strict;
+        }
+        self.restore(turns);
+    }
+
     /// Rehydrate visible dialogue only. Historical content is data, never executable Echo.
     pub(crate) fn restore(&mut self, turns: &[crate::stream::Turn]) {
         let mut available = 48 * 1024;

@@ -53,7 +53,21 @@ fn log_names_sort_with_previous_formats() {
     }
 }
 
+fn lock_turn(file: &fs::File) -> io::Result<()> {
+    file.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock,
+            "Kodama is writing this conversation in another window. Retry after the turn finishes. If all windows are idle, restart Zed to release older server locks."),
+        fs::TryLockError::Error(e) => e,
+    })
+}
+
+fn revision(file: &fs::File) -> io::Result<(u64, SystemTime)> {
+    let m = file.metadata()?;
+    Ok((m.len(), m.modified()?))
+}
+
 struct Stream {
+    revision: (u64, SystemTime),
     interrupted: bool,
     file: fs::File,
     path: PathBuf,
@@ -70,6 +84,42 @@ impl Drop for Stream {
 }
 
 impl Stream {
+    // Idle windows retain a snapshot, never a writer lock.
+    fn begin(&mut self, created: bool, prompt: &str) -> io::Result<()> {
+        if !created {
+            lock_turn(&self.file)?;
+        }
+        let result = (|| {
+            let current = revision(&self.file)?;
+            let path_meta = fs::symlink_metadata(&self.path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let file = self.file.metadata()?;
+                if file.nlink() != 1
+                    || (file.dev(), file.ino()) != (path_meta.dev(), path_meta.ino())
+                {
+                    return Err(io::Error::other(
+                        "Conversation file changed. Reopen this thread.",
+                    ));
+                }
+            }
+            if current != self.revision || !path_meta.is_file() {
+                return Err(io::Error::other(
+                    "Another window updated this conversation. Reopen the thread to load the latest messages.",
+                ));
+            }
+            if self.interrupted {
+                self.append(&format!("\n\n<!-- stopped {} -->\n", now()), true)?;
+                self.interrupted = false;
+            }
+            self.append(prompt, true)
+        })();
+        if result.is_err() {
+            self.file.unlock()?;
+        }
+        result
+    }
     fn append(&self, text: &str, durable: bool) -> io::Result<()> {
         if self.path.is_symlink() || self.path.parent().unwrap().is_symlink() {
             return Err(io::Error::other("refusing redirected stream"));
@@ -128,7 +178,7 @@ impl Streams {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            let mut f = match opts.create_new(true).write(true).open(&path) {
+            let mut f = match opts.create_new(true).append(true).open(&path) {
                 Ok(f) => f,
                 Err(e)
                     if !self.pending.contains_key(id)
@@ -138,12 +188,13 @@ impl Streams {
                 }
                 Err(e) => return Err(e),
             };
+            lock_turn(&f)?;
             writeln!(f, "# {} · Zed\n", self.name)?;
-            f.try_lock().map_err(io::Error::other)?;
             if let Some(cwd) = self.pending.get(id) {
                 writeln!(f, "<!-- cwd {} -->", serde_json::to_string(cwd)?)?;
             }
             return Ok(Stream {
+                revision: revision(&f)?,
                 interrupted: false,
                 file: f,
                 path,
@@ -163,17 +214,14 @@ impl Streams {
         let id = p["sessionId"]
             .as_str()
             .ok_or_else(|| io::Error::other("missing session"))?;
-        if !self.logs.contains_key(id) {
+        let created = !self.logs.contains_key(id);
+        if created {
             self.logs.insert(id.into(), self.create(id)?);
             self.pending.remove(id);
         }
         let log = self.logs.get_mut(id).unwrap();
         if log.active.is_some() {
             return Err(io::Error::other("agent is still answering"));
-        }
-        if log.interrupted {
-            log.append(&format!("\n\n<!-- stopped {} -->\n", now()), true)?;
-            log.interrupted = false;
         }
         let text = p["prompt"]
             .as_array()
@@ -183,12 +231,12 @@ impl Streams {
             .filter_map(|b| b["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        log.append(
+        log.begin(
+            created,
             &format!(
                 "\n## User\n\n<!-- prompt-bytes {} -->\n{text}\n\n## Assistant\n\n",
                 text.len()
             ),
-            true,
         )?;
         log.active = Some(req["id"].clone());
         Ok(())
@@ -268,6 +316,8 @@ impl Streams {
                 None => "failed",
             };
             log.append(&format!("\n\n<!-- {state} {} -->\n", now()), true)?;
+            log.revision = revision(&log.file)?;
+            log.file.unlock()?;
             log.active = None;
             log.tools.clear();
         }
@@ -428,8 +478,7 @@ impl Streams {
             return Err(io::Error::other("invalid or oversized stream"));
         }
         if lock {
-            f.try_lock()
-                .map_err(|_| io::Error::other("session already open in another server"))?;
+            lock_turn(&f)?;
         }
         let mut data = vec![];
         (&mut f)
@@ -512,9 +561,13 @@ impl Streams {
         Ok(result)
     }
     pub fn load(&mut self, id: &str, cwd: &str) -> io::Result<Vec<Turn>> {
+        self.load_snapshot(id, cwd).map(|(turns, _)| turns)
+    }
+    /// The flag tells an existing agent to refresh its context after another writer.
+    pub fn load_snapshot(&mut self, id: &str, cwd: &str) -> io::Result<(Vec<Turn>, bool)> {
         valid_cwd(cwd)?;
         if self.pending.get(id).is_some_and(|c| c == cwd) {
-            return Ok(vec![]);
+            return Ok((vec![], false));
         }
         if self.logs.get(id).is_some_and(|l| l.active.is_some()) {
             return Err(io::Error::other("session busy"));
@@ -532,25 +585,29 @@ impl Streams {
                 io::Error::other(message)
             })?
             .1;
-        let fresh = !self.logs.contains_key(id);
-        let (file, _, _, body) = self.inspect(&path, Some(cwd), true, fresh)?;
+        let (file, _, _, body) = self.inspect(&path, Some(cwd), true, true)?;
+        let revision = revision(&file)?;
+        file.unlock()?;
+        let changed = self
+            .logs
+            .get(id)
+            .is_some_and(|log| log.revision != revision);
         let (turns, interrupted) = parse_turns(&body);
         if turns.is_empty() {
             return Err(io::Error::other("no readable conversation"));
         }
-        if fresh {
-            self.logs.insert(
-                id.into(),
-                Stream {
-                    path,
-                    interrupted,
-                    file,
-                    active: None,
-                    tools: HashMap::new(),
-                },
-            );
-        }
-        Ok(turns)
+        self.logs.insert(
+            id.into(),
+            Stream {
+                revision,
+                path,
+                interrupted,
+                file,
+                active: None,
+                tools: HashMap::new(),
+            },
+        );
+        Ok((turns, changed))
     }
 }
 

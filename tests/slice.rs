@@ -796,7 +796,7 @@ fn acp_history_replays_before_load_and_continues_after_restart() {
     store
         .receive(&json!({"id":9,"result":{"stopReason":"end_turn"}}))
         .unwrap();
-    assert!(make().load(&sid, cwd).is_err());
+    assert_eq!(make().load(&sid, cwd).unwrap().len(), 1);
     drop(store);
     assert!(make().load("../fake", cwd).is_err());
     assert!(
@@ -1206,4 +1206,39 @@ fn live_activity_follows_client_capabilities() {
         assert_eq!(end["toolCallId"], start["toolCallId"]);
         assert_eq!(end["status"], "completed");
     }
+}
+
+#[test]
+fn idle_windows_share_history_but_turns_require_a_current_snapshot() {
+    use kodama::stream::Streams;
+    let dir = TempDir::new("two-windows");
+    let make = || Streams::new(&dir.0, "Kodama");
+    let mut a = make();
+    let mut b = make();
+    let cwd = "/project";
+    let sid = a.reserve(cwd).unwrap();
+    let prompt = json!({"method":"session/prompt","id":1,"params":{"sessionId":sid,"prompt":[{"type":"text","text":"hello"}]}});
+    let end = json!({"id":1,"result":{"stopReason":"end_turn"}});
+    a.start(&prompt).unwrap();
+    assert_eq!(
+        b.load(&sid, cwd).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    a.receive(&end).unwrap();
+    assert_eq!(b.load(&sid, cwd).unwrap().len(), 1);
+    a.start(&prompt).unwrap();
+    assert_eq!(
+        b.start(&prompt).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    a.receive(&json!({"id":1,"result":{"stopReason":"cancelled"}}))
+        .unwrap();
+    assert!(b.start(&prompt).unwrap_err().to_string().contains("Reopen"));
+    let (history, changed) = b.load_snapshot(&sid, cwd).unwrap();
+    assert!(changed);
+    assert_eq!(history.len(), 2);
+    b.start(&prompt).unwrap();
+    b.receive(&json!({"id":1,"error":{"code":-32603}})).unwrap();
+    assert_eq!(a.load(&sid, cwd).unwrap().len(), 3);
+    assert!(!a.load_snapshot(&sid, cwd).unwrap().1);
 }
