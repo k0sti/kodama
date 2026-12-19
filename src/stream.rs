@@ -61,6 +61,14 @@ struct Stream {
     tools: HashMap<String, String>,
 }
 
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // A forked child may still hold a duplicate descriptor until exec.
+        // Release ownership when this session ends, even in that window.
+        let _ = self.file.unlock();
+    }
+}
+
 impl Stream {
     fn append(&self, text: &str, durable: bool) -> io::Result<()> {
         if self.path.is_symlink() || self.path.parent().unwrap().is_symlink() {
@@ -543,4 +551,22 @@ impl Streams {
         }
         Ok(turns)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_stream_releases_lock_with_duplicate_descriptor() {
+    let dir = std::env::temp_dir().join(format!("kodama-lock-{}-{}", std::process::id(), now()));
+    let logs = Streams::new(&dir, "Kodama");
+    let stream = logs.create("example").unwrap();
+    let duplicate = stream.file.try_clone().unwrap();
+    let other = fs::OpenOptions::new()
+        .append(true)
+        .open(&stream.path)
+        .unwrap();
+    assert!(other.try_lock().is_err());
+    drop(stream);
+    other.try_lock().unwrap();
+    drop(duplicate);
+    fs::remove_dir_all(dir).unwrap();
 }
