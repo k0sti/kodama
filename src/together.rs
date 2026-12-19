@@ -1,0 +1,438 @@
+use std::fmt;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::budget::{Budget, BudgetExceeded, BudgetSnapshot, Usage};
+
+pub const DEFAULT_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
+pub const DEFAULT_BASE_URL: &str = "https://api.together.xyz/v1";
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_048_576;
+
+static INIT_CRYPTO: Once = Once::new();
+
+fn ensure_crypto_provider() {
+    INIT_CRYPTO.call_once(|| {
+        // Use ring so builds do not require cmake/C++ toolchains for aws-lc-sys.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// API key wrapper that never exposes its value in `Debug` or `Display`.
+#[derive(Clone)]
+pub struct SecretKey(String);
+
+impl SecretKey {
+    pub fn from_string(raw: String) -> Result<Self, String> {
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("Together API key is empty".to_string());
+        }
+        Ok(Self(trimmed))
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path).map_err(|e| {
+            format!(
+                "failed to read Together API key file {}: {e}",
+                path.display()
+            )
+        })?;
+        Self::from_string(raw)
+    }
+
+    /// Resolves the default key path without embedding user-specific paths in code:
+    /// 1. `KODAMA_TOGETHER_KEY_FILE`
+    /// 2. `$XDG_CONFIG_HOME/kodama/secrets/together-api-key`
+    /// 3. `$HOME/.config/kodama/secrets/together-api-key`
+    pub fn default_path() -> Result<PathBuf, String> {
+        if let Ok(path) = std::env::var("KODAMA_TOGETHER_KEY_FILE") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed)
+                    .join("kodama")
+                    .join("secrets")
+                    .join("together-api-key"));
+            }
+        }
+        let home = std::env::var("HOME")
+            .map_err(|_| "neither KODAMA_TOGETHER_KEY_FILE nor HOME is set".to_string())?;
+        Ok(PathBuf::from(home)
+            .join(".config")
+            .join("kodama")
+            .join("secrets")
+            .join("together-api-key"))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretKey([REDACTED])")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: content.into(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatEvent {
+    TextDelta(String),
+    ThoughtDelta(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatResponse {
+    pub text: String,
+    pub reasoning: String,
+    pub usage: Usage,
+    pub cost_usd: f64,
+    pub budget: BudgetSnapshot,
+}
+
+#[derive(Debug)]
+pub enum ChatError {
+    Cancelled,
+    Budget(BudgetExceeded),
+    Transport(String),
+    Protocol(String),
+}
+
+impl fmt::Display for ChatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("request cancelled"),
+            Self::Budget(err) => write!(f, "{err}"),
+            Self::Transport(msg) => write!(f, "provider HTTP error: {msg}"),
+            Self::Protocol(msg) => write!(f, "provider response error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ChatError {}
+
+pub trait ChatClient: Send + Sync {
+    fn chat(
+        &self,
+        messages: &[ChatMessage],
+        cancelled: &AtomicBool,
+        on_event: &mut dyn FnMut(ChatEvent),
+    ) -> Result<ChatResponse, ChatError>;
+
+    fn model(&self) -> &str;
+    fn context_window(&self) -> u64;
+    fn budget(&self) -> &Budget;
+}
+
+#[derive(Debug, Clone)]
+pub struct TogetherConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: SecretKey,
+    pub budget: Budget,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+}
+
+pub struct TogetherClient {
+    config: TogetherConfig,
+    agent: ureq::Agent,
+}
+
+impl TogetherClient {
+    pub fn new(config: TogetherConfig) -> Self {
+        ensure_crypto_provider();
+        let agent_config = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_recv_response(Some(Duration::from_secs(120)))
+            .timeout_recv_body(Some(Duration::from_secs(300)))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            config,
+            agent: ureq::Agent::new_with_config(agent_config),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct ChatCompletionRequest<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    stream: bool,
+    stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+    usage: Option<ApiUsage>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: Option<StreamDelta>,
+    #[serde(default)]
+    message: Option<StreamDelta>,
+}
+
+#[derive(Deserialize, Default)]
+struct StreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ApiUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Deserialize, Default)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: u64,
+}
+
+impl From<ApiUsage> for Usage {
+    fn from(u: ApiUsage) -> Self {
+        Self {
+            prompt_tokens: u.prompt_tokens,
+            cached_tokens: u
+                .prompt_tokens_details
+                .map(|d| d.cached_tokens)
+                .unwrap_or(0),
+            completion_tokens: u.completion_tokens,
+        }
+    }
+}
+
+impl ChatClient for TogetherClient {
+    fn chat(
+        &self,
+        messages: &[ChatMessage],
+        cancelled: &AtomicBool,
+        on_event: &mut dyn FnMut(ChatEvent),
+    ) -> Result<ChatResponse, ChatError> {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(ChatError::Cancelled);
+        }
+        self.config
+            .budget
+            .check_available()
+            .map_err(ChatError::Budget)?;
+
+        let url = format!(
+            "{}/chat/completions",
+            self.config.base_url.trim_end_matches('/')
+        );
+        let payload = ChatCompletionRequest {
+            model: &self.config.model,
+            messages,
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            max_tokens: self.config.max_tokens,
+            temperature: self.config.temperature,
+        };
+        let body_json = serde_json::to_string(&payload)
+            .map_err(|e| ChatError::Protocol(format!("failed to encode request: {e}")))?;
+
+        let auth = format!("Bearer {}", self.config.api_key.as_str());
+        let response = self
+            .agent
+            .post(&url)
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream, application/json")
+            .send(body_json.as_bytes())
+            .map_err(|e| ChatError::Transport(e.to_string()))?;
+
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+
+        if status >= 400 {
+            let err_body = response
+                .into_body()
+                .read_to_string()
+                .unwrap_or_else(|_| String::new());
+            let snippet: String = err_body.chars().take(400).collect();
+            return Err(ChatError::Transport(format!("HTTP {status}: {snippet}")));
+        }
+
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut usage = Usage::default();
+
+        if content_type.contains("text/event-stream") {
+            let reader = BufReader::new(response.into_body().into_reader());
+            for line_res in reader.lines() {
+                if cancelled.load(Ordering::SeqCst) {
+                    if usage.total_tokens() > 0 {
+                        let _ = self.config.budget.record(&self.config.model, usage);
+                    }
+                    return Err(ChatError::Cancelled);
+                }
+                let line = line_res.map_err(|e| ChatError::Transport(e.to_string()))?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with(':') {
+                    continue;
+                }
+                let Some(data) = trimmed.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    break;
+                }
+                let chunk: StreamChunk = serde_json::from_str(data)
+                    .map_err(|e| ChatError::Protocol(format!("bad SSE JSON chunk: {e}")))?;
+                if let Some(u) = chunk.usage {
+                    usage = u.into();
+                }
+                if let Some(choice) = chunk.choices.into_iter().next()
+                    && let Some(delta) = choice.delta.or(choice.message)
+                {
+                    if let Some(thought) = delta.reasoning_content.or(delta.reasoning)
+                        && !thought.is_empty()
+                    {
+                        reasoning.push_str(&thought);
+                        on_event(ChatEvent::ThoughtDelta(thought));
+                    }
+                    if let Some(content) = delta.content
+                        && !content.is_empty()
+                    {
+                        text.push_str(&content);
+                        on_event(ChatEvent::TextDelta(content));
+                    }
+                }
+            }
+        } else {
+            let raw = response
+                .into_body()
+                .read_to_string()
+                .map_err(|e| ChatError::Transport(e.to_string()))?;
+            let chunk: StreamChunk = serde_json::from_str(&raw)
+                .map_err(|e| ChatError::Protocol(format!("bad JSON response: {e}")))?;
+            if let Some(u) = chunk.usage {
+                usage = u.into();
+            }
+            if let Some(choice) = chunk.choices.into_iter().next()
+                && let Some(msg) = choice.message.or(choice.delta)
+            {
+                if let Some(thought) = msg.reasoning_content.or(msg.reasoning)
+                    && !thought.is_empty()
+                {
+                    reasoning.push_str(&thought);
+                    on_event(ChatEvent::ThoughtDelta(thought));
+                }
+                if let Some(content) = msg.content
+                    && !content.is_empty()
+                {
+                    text.push_str(&content);
+                    on_event(ChatEvent::TextDelta(content));
+                }
+            }
+        }
+
+        let record = self.config.budget.record(&self.config.model, usage);
+        Ok(ChatResponse {
+            text,
+            reasoning,
+            usage,
+            cost_usd: record.call_cost_usd,
+            budget: record.snapshot,
+        })
+    }
+
+    fn model(&self) -> &str {
+        &self.config.model
+    }
+
+    fn context_window(&self) -> u64 {
+        DEFAULT_CONTEXT_WINDOW
+    }
+
+    fn budget(&self) -> &Budget {
+        &self.config.budget
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_key_debug_is_redacted() {
+        let key = SecretKey::from_string("sk-super-secret-value\n".to_string()).unwrap();
+        let debug = format!("{key:?}");
+        assert!(!debug.contains("super-secret"));
+        assert!(debug.contains("REDACTED"));
+    }
+}

@@ -60,8 +60,23 @@ cargo run --locked -- --version
 ```
 
 Without Nix, install stable Rust and run the same Cargo commands. The project
-starts as one `kodama` crate with a library and binary, with no external Rust
-dependencies. Split it only when a second consumer needs it.
+starts as one `kodama` crate with a library and binary. Split it only when a
+second consumer needs it.
+
+## Running over ACP
+
+Kodama speaks [ACP v1](https://agentclientprotocol.com) over stdio so editors
+such as Zed can drive it directly:
+
+```sh
+cargo run --locked -- acp
+```
+
+By default, Kodama calls Together AI's `deepseek-ai/DeepSeek-V4.1-Flash` model,
+reads the API key from `$KODAMA_TOGETHER_KEY_FILE`,
+`$XDG_CONFIG_HOME/kodama/secrets/together-api-key`, or
+`~/.config/kodama/secrets/together-api-key`, and enforces a hard `$1.00` total
+spend cap in code.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the short development loop and DCO
 sign-off requirements.

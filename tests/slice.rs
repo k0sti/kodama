@@ -1,0 +1,448 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{BufReader, Cursor, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use kodama::acp;
+use kodama::budget::{Budget, Usage};
+use kodama::echo::{EchoConfig, ToolEvent, ToolSink, extract_echo_blocks, run_echo_block};
+use kodama::together::{ChatClient, ChatError, ChatEvent, ChatMessage, ChatResponse};
+use serde_json::{Value, json};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("kodama-{prefix}-{pid}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct MockClient {
+    budget: Budget,
+    replies: Mutex<VecDeque<String>>,
+    delay: Duration,
+    seen_messages: Mutex<Vec<Vec<ChatMessage>>>,
+}
+
+impl MockClient {
+    fn new(replies: Vec<&str>) -> Arc<Self> {
+        Arc::new(Self {
+            budget: Budget::with_logging(1.0, false),
+            replies: Mutex::new(replies.into_iter().map(String::from).collect()),
+            delay: Duration::ZERO,
+            seen_messages: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn with_delay(mut replies: Vec<&str>, delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            budget: Budget::with_logging(1.0, false),
+            replies: Mutex::new(replies.drain(..).map(String::from).collect()),
+            delay,
+            seen_messages: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ChatClient for MockClient {
+    fn chat(
+        &self,
+        messages: &[ChatMessage],
+        cancelled: &AtomicBool,
+        on_event: &mut dyn FnMut(ChatEvent),
+    ) -> Result<ChatResponse, ChatError> {
+        self.seen_messages.lock().unwrap().push(messages.to_vec());
+        if !self.delay.is_zero() {
+            let steps = 50;
+            let step = self.delay / steps;
+            for _ in 0..steps {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(ChatError::Cancelled);
+                }
+                thread::sleep(step);
+            }
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(ChatError::Cancelled);
+        }
+        self.budget.check_available().map_err(ChatError::Budget)?;
+
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| "done".to_string());
+        on_event(ChatEvent::TextDelta(reply.clone()));
+        let rec = self.budget.record(
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            Usage {
+                prompt_tokens: 100,
+                cached_tokens: 20,
+                completion_tokens: 40,
+            },
+        );
+        Ok(ChatResponse {
+            text: reply,
+            reasoning: String::new(),
+            usage: rec.usage,
+            cost_usd: rec.call_cost_usd,
+            budget: rec.snapshot,
+        })
+    }
+
+    fn model(&self) -> &str {
+        "deepseek-ai/DeepSeek-V4.1-Flash"
+    }
+
+    fn context_window(&self) -> u64 {
+        1_048_576
+    }
+
+    fn budget(&self) -> &Budget {
+        &self.budget
+    }
+}
+
+fn make_echo_cfg(
+    dir: &TempDir,
+    client: Arc<dyn ChatClient>,
+) -> (EchoConfig, Arc<Mutex<Vec<ToolEvent>>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = events.clone();
+    let on_tool: ToolSink = Arc::new(move |ev| {
+        sink_events.lock().unwrap().push(ev);
+    });
+    let cfg = EchoConfig {
+        workspace_root: dir.0.clone(),
+        client,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        call_counter: Arc::new(AtomicU64::new(0)),
+        on_tool,
+    };
+    (cfg, events)
+}
+
+#[test]
+fn echo_builtin_read_and_sandbox() {
+    let dir = TempDir::new("read");
+    fs::write(dir.0.join("hello.txt"), "line1\nline2\nline3\n").unwrap();
+
+    let (cfg, events) = make_echo_cfg(&dir, MockClient::new(vec![]));
+    let out = run_echo_block(
+        r#"
+entries = read "."
+part = read "hello.txt", 2, 3
+print "entries={entries}"
+part
+"#,
+        &cfg,
+    );
+    assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+    assert!(out.stdout.contains("hello.txt"));
+    assert_eq!(out.return_value.as_deref(), Some("line2\nline3"));
+    assert_eq!(events.lock().unwrap().len(), 4); // 2 starts + 2 finishes
+
+    // Path traversal outside workspace must fail.
+    let escape = run_echo_block(r#"read "../""#, &cfg);
+    assert!(escape.error.is_some());
+
+    // Host io/os modules must be stripped from Koto prelude.
+    let no_os = run_echo_block(r#"os.name()"#, &cfg);
+    assert!(no_os.error.is_some());
+}
+
+#[test]
+fn echo_builtin_edit_exact_replace_with_raw_strings() {
+    let dir = TempDir::new("edit");
+    fs::write(
+        dir.0.join("sample.rs"),
+        "fn greet() {\n    println!(\"old\");\n}\n",
+    )
+    .unwrap();
+
+    let (cfg, events) = make_echo_cfg(&dir, MockClient::new(vec![]));
+    let out = run_echo_block(
+        r##"
+edit "sample.rs", r#'fn greet() {
+    println!("old");
+}'#, r#'fn greet() {
+    println!("new");
+}'#
+"##,
+        &cfg,
+    );
+    assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+    let updated = fs::read_to_string(dir.0.join("sample.rs")).unwrap();
+    assert!(updated.contains("println!(\"new\")"));
+
+    {
+        let evs = events.lock().unwrap();
+        let has_diff = evs.iter().any(|e| {
+            matches!(
+                e,
+                ToolEvent::Finish {
+                    diff: Some(_),
+                    ok: true,
+                    ..
+                }
+            )
+        });
+        assert!(has_diff, "expected edit tool event to emit diff");
+    }
+
+    // Non-unique match must fail cleanly.
+    fs::write(dir.0.join("dup.txt"), "foo\nfoo\n").unwrap();
+    let dup = run_echo_block(r#"edit "dup.txt", "foo", "bar""#, &cfg);
+    assert!(
+        dup.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("matched 2 times")
+    );
+}
+
+#[test]
+fn echo_builtin_run_command() {
+    let dir = TempDir::new("run");
+    let (cfg, _) = make_echo_cfg(&dir, MockClient::new(vec![]));
+    let out = run_echo_block(
+        r#"
+res = run "printf 'hello-echo'"
+print "ok={res.ok} status={res.status}"
+res.stdout
+"#,
+        &cfg,
+    );
+    assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+    assert!(out.stdout.contains("ok=true status=0"));
+    assert_eq!(out.return_value.as_deref(), Some("hello-echo"));
+}
+
+#[test]
+fn echo_builtin_ask_and_budget() {
+    let dir = TempDir::new("ask");
+    let client = MockClient::new(vec!["helper-answer"]);
+    let (cfg, _) = make_echo_cfg(&dir, client);
+    let out = run_echo_block(
+        r#"
+ans = ask "summarize"
+b = budget()
+print "ans={ans} calls={b.calls} ok={b.ok}"
+b.spent_usd > 0
+"#,
+        &cfg,
+    );
+    assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+    assert!(out.stdout.contains("ans=helper-answer calls=1 ok=true"));
+    assert_eq!(out.return_value.as_deref(), Some("true"));
+}
+
+#[test]
+fn extract_echo_blocks_handles_nested_fences() {
+    let reply = "Thinking...\n````echo\nx = 1\n````\nMore text\n```rust\nfn a() {}\n```\n```echo\nread \"a\"\n```";
+    let blocks = extract_echo_blocks(reply);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].trim(), "x = 1");
+    assert_eq!(blocks[1].trim(), "read \"a\"");
+}
+
+#[test]
+fn acp_end_to_end_echo_edit_flow() {
+    let dir = TempDir::new("acp-e2e");
+    fs::write(dir.0.join("note.txt"), "status: draft\n").unwrap();
+
+    let mock = MockClient::new(vec![
+        concat!(
+            "Checking and updating `note.txt`.\n```echo\n",
+            "before = read \"note.txt\"\n",
+            "edit \"note.txt\", \"status: draft\", \"status: ready\"\n",
+            "res = run \"cat note.txt\"\n",
+            "b = budget()\n",
+            "print \"after={res.stdout} calls={b.calls}\"\n",
+            "```\n",
+        ),
+        "Updated `note.txt` from draft to ready and verified the content.",
+    ]);
+
+    let input = format!(
+        "{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":dir.0.to_string_lossy(),"mcpServers":[]}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"kodama-session-1","prompt":[{"type":"text","text":"Mark note.txt as ready"}]}}),
+    );
+
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    acp::serve(
+        BufReader::new(Cursor::new(input.into_bytes())),
+        SharedWriter(out_buf.clone()),
+        mock.clone(),
+    )
+    .unwrap();
+
+    let raw = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+    let msgs: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json-rpc line"))
+        .collect();
+
+    // Initialize response
+    assert_eq!(msgs[0]["id"], 1);
+    assert_eq!(msgs[0]["result"]["protocolVersion"], 1);
+
+    // session/new response
+    assert_eq!(msgs[1]["id"], 2);
+    assert_eq!(msgs[1]["result"]["sessionId"], "kodama-session-1");
+
+    // Streamed updates + final prompt response
+    let has_text_chunk = msgs.iter().any(|m| {
+        m["method"] == "session/update"
+            && m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+    });
+    let has_tool_call = msgs.iter().any(|m| {
+        m["method"] == "session/update" && m["params"]["update"]["sessionUpdate"] == "tool_call"
+    });
+    let has_diff_update = msgs.iter().any(|m| {
+        m["method"] == "session/update"
+            && m["params"]["update"]["sessionUpdate"] == "tool_call_update"
+            && m["params"]["update"]["content"]
+                .as_array()
+                .map(|arr| arr.iter().any(|c| c["type"] == "diff"))
+                .unwrap_or(false)
+    });
+    let has_usage = msgs.iter().any(|m| {
+        m["method"] == "session/update" && m["params"]["update"]["sessionUpdate"] == "usage_update"
+    });
+    let prompt_resp = msgs.iter().find(|m| m["id"] == 3).expect("prompt response");
+
+    assert!(has_text_chunk);
+    assert!(has_tool_call);
+    assert!(has_diff_update);
+    assert!(has_usage);
+    assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+
+    // Verify file on disk was edited by Echo.
+    assert_eq!(
+        fs::read_to_string(dir.0.join("note.txt")).unwrap(),
+        "status: ready\n"
+    );
+    // Verify second model call received Echo result feedback.
+    let seen = mock.seen_messages.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].last().unwrap().content.contains("[Echo result]"));
+    assert!(seen[1].last().unwrap().content.contains("status: ready"));
+}
+
+#[test]
+fn acp_session_cancel_aborts_inflight_prompt() {
+    let dir = TempDir::new("acp-cancel");
+    let mock = MockClient::with_delay(vec!["too late"], Duration::from_secs(3));
+
+    // Simple synchronous pipe between test driver and ACP server.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    struct ChannelReader {
+        rx: std::sync::mpsc::Receiver<String>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+    impl Read for ChannelReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.buf.len() {
+                match self.rx.recv() {
+                    Ok(line) => {
+                        self.buf = line.into_bytes();
+                        self.pos = 0;
+                    }
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = (self.buf.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let out_clone = out_buf.clone();
+    let server = thread::spawn(move || {
+        let reader = BufReader::new(ChannelReader {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+        });
+        acp::serve(reader, SharedWriter(out_clone), mock).unwrap();
+    });
+
+    tx.send(format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}})
+    ))
+    .unwrap();
+    tx.send(format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":dir.0.to_string_lossy(),"mcpServers":[]}})
+    ))
+    .unwrap();
+    tx.send(format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"kodama-session-1","prompt":[{"type":"text","text":"slow task"}]}})
+    ))
+    .unwrap();
+
+    thread::sleep(Duration::from_millis(120));
+    tx.send(format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"kodama-session-1"}})
+    ))
+    .unwrap();
+    drop(tx);
+    server.join().unwrap();
+
+    let raw = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+    let msgs: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json-rpc line"))
+        .collect();
+    let prompt_resp = msgs.iter().find(|m| m["id"] == 3).expect("prompt response");
+    assert_eq!(prompt_resp["result"]["stopReason"], "cancelled");
+}

@@ -1,0 +1,818 @@
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use koto::prelude::*;
+use koto::{Koto, KotoSettings, Ptr};
+use serde_json::{Value, json};
+
+use crate::together::{ChatClient, ChatError, ChatMessage};
+
+const MAX_READ_BYTES: usize = 32 * 1024;
+const MAX_CMD_OUTPUT_BYTES: usize = 16 * 1024;
+const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_SCRIPT_LIMIT: Duration = Duration::from_secs(180);
+
+pub type ToolSink = Arc<dyn Fn(ToolEvent) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    Read,
+    Edit,
+    Execute,
+    Think,
+    Other,
+}
+
+impl ToolKind {
+    pub fn as_acp_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Execute => "execute",
+            Self::Think => "think",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDiff {
+    pub path: String,
+    pub old_text: String,
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ToolEvent {
+    Start {
+        id: String,
+        name: String,
+        kind: ToolKind,
+        title: String,
+        path: Option<String>,
+        raw_input: Value,
+    },
+    Finish {
+        id: String,
+        ok: bool,
+        output: String,
+        diff: Option<ToolDiff>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct EchoOutcome {
+    pub stdout: String,
+    pub return_value: Option<String>,
+    pub error: Option<String>,
+    pub cancelled: bool,
+    pub tool_calls: u64,
+}
+
+impl EchoOutcome {
+    pub fn format_for_model(&self) -> String {
+        let mut out = String::new();
+        if !self.stdout.trim().is_empty() {
+            out.push_str("stdout:\n");
+            out.push_str(self.stdout.trim_end());
+            out.push('\n');
+        }
+        if let Some(val) = &self.return_value
+            && !val.is_empty()
+        {
+            out.push_str("result:\n");
+            out.push_str(val);
+            out.push('\n');
+        }
+        if let Some(err) = &self.error {
+            out.push_str("error:\n");
+            out.push_str(err);
+            out.push('\n');
+        }
+        if out.is_empty() {
+            out.push_str("(ok, no output)\n");
+        }
+        out
+    }
+}
+
+/// Extracts all fenced ```` ```echo ```` blocks from assistant text.
+pub fn extract_echo_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut active_fence: Option<usize> = None;
+    let mut current = String::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(fence_len) = active_fence {
+            let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            if ticks >= fence_len && trimmed[ticks..].trim().is_empty() {
+                blocks.push(std::mem::take(&mut current));
+                active_fence = None;
+            } else {
+                current.push_str(line);
+                current.push('\n');
+            }
+        } else {
+            let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            if ticks >= 3 {
+                let info = trimmed[ticks..].trim();
+                let lang = info.split_whitespace().next().unwrap_or("");
+                if lang.eq_ignore_ascii_case("echo") {
+                    active_fence = Some(ticks);
+                    current.clear();
+                }
+            }
+        }
+    }
+
+    blocks
+}
+
+/// In-memory `KotoFile` capturing Koto `print` output so ACP stdout is never polluted.
+#[derive(Clone)]
+struct CaptureStream {
+    id: KString,
+    buf: Arc<Mutex<String>>,
+}
+
+impl CaptureStream {
+    fn new(id: &str, buf: Arc<Mutex<String>>) -> Self {
+        Self { id: id.into(), buf }
+    }
+}
+
+impl KotoRead for CaptureStream {}
+
+impl KotoWrite for CaptureStream {
+    fn write(&self, bytes: &[u8]) -> koto::runtime::Result<()> {
+        let s = String::from_utf8_lossy(bytes);
+        let mut buf = self.buf.lock().expect("capture stream mutex poisoned");
+        buf.push_str(&s);
+        Ok(())
+    }
+
+    fn write_line(&self, text: &str) -> koto::runtime::Result<()> {
+        let mut buf = self.buf.lock().expect("capture stream mutex poisoned");
+        buf.push_str(text);
+        buf.push('\n');
+        Ok(())
+    }
+
+    fn flush(&self) -> koto::runtime::Result<()> {
+        Ok(())
+    }
+}
+
+impl KotoFile for CaptureStream {
+    fn id(&self) -> KString {
+        self.id.clone()
+    }
+}
+
+pub struct EchoConfig {
+    pub workspace_root: PathBuf,
+    pub client: Arc<dyn ChatClient>,
+    pub cancelled: Arc<AtomicBool>,
+    pub call_counter: Arc<AtomicU64>,
+    pub on_tool: ToolSink,
+}
+
+#[derive(Clone)]
+struct BuiltinEnv {
+    root: PathBuf,
+    client: Arc<dyn ChatClient>,
+    cancelled: Arc<AtomicBool>,
+    call_counter: Arc<AtomicU64>,
+    block_calls: Arc<AtomicU64>,
+    on_tool: ToolSink,
+}
+
+impl BuiltinEnv {
+    fn next_call_id(&self) -> String {
+        let n = self.call_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        self.block_calls.fetch_add(1, Ordering::SeqCst);
+        format!("echo-{n}")
+    }
+
+    fn check_cancelled(&self) -> koto::runtime::Result<()> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub fn run_echo_block(script: &str, cfg: &EchoConfig) -> EchoOutcome {
+    if cfg.cancelled.load(Ordering::SeqCst) {
+        return EchoOutcome {
+            stdout: String::new(),
+            return_value: None,
+            error: Some("cancelled".to_string()),
+            cancelled: true,
+            tool_calls: 0,
+        };
+    }
+
+    let canon_root = match fs::canonicalize(&cfg.workspace_root) {
+        Ok(p) => p,
+        Err(e) => {
+            return EchoOutcome {
+                stdout: String::new(),
+                return_value: None,
+                error: Some(format!(
+                    "invalid workspace root {}: {e}",
+                    cfg.workspace_root.display()
+                )),
+                cancelled: false,
+                tool_calls: 0,
+            };
+        }
+    };
+
+    let captured_stdout = Arc::new(Mutex::new(String::new()));
+    let captured_stderr = Arc::new(Mutex::new(String::new()));
+    let block_calls = Arc::new(AtomicU64::new(0));
+
+    let settings = KotoSettings {
+        vm_settings: KotoVmSettings {
+            execution_limit: Some(DEFAULT_SCRIPT_LIMIT),
+            stdout: make_ptr!(CaptureStream::new("echo_stdout", captured_stdout.clone())),
+            stderr: make_ptr!(CaptureStream::new("echo_stderr", captured_stderr.clone())),
+            ..KotoVmSettings::default()
+        },
+        ..KotoSettings::default()
+    };
+
+    let mut koto = Koto::with_settings(settings);
+
+    // Sandbox: strip unrestricted host I/O and OS modules from Koto's default prelude.
+    {
+        let prelude = koto.prelude();
+        let mut data = prelude.data_mut();
+        data.shift_remove("io");
+        data.shift_remove("os");
+    }
+
+    let env = BuiltinEnv {
+        root: canon_root,
+        client: cfg.client.clone(),
+        cancelled: cfg.cancelled.clone(),
+        call_counter: cfg.call_counter.clone(),
+        block_calls: block_calls.clone(),
+        on_tool: cfg.on_tool.clone(),
+    };
+
+    register_builtins(koto.prelude(), env);
+
+    let run_res = koto.compile_and_run(script);
+
+    let mut stdout = captured_stdout
+        .lock()
+        .expect("stdout mutex poisoned")
+        .clone();
+    let stderr = captured_stderr
+        .lock()
+        .expect("stderr mutex poisoned")
+        .clone();
+    if !stderr.is_empty() {
+        if !stdout.is_empty() && !stdout.ends_with('\n') {
+            stdout.push('\n');
+        }
+        stdout.push_str(&stderr);
+    }
+
+    let cancelled = cfg.cancelled.load(Ordering::SeqCst);
+    let tool_calls = block_calls.load(Ordering::SeqCst);
+
+    match run_res {
+        Ok(value) => {
+            let return_value = match value {
+                KValue::Null => None,
+                other => match koto.value_to_string(other) {
+                    Ok(s) => Some(truncate_utf8(&s, MAX_READ_BYTES)),
+                    Err(e) => Some(format!("<display error: {e}>")),
+                },
+            };
+            EchoOutcome {
+                stdout: truncate_utf8(&stdout, MAX_READ_BYTES),
+                return_value,
+                error: None,
+                cancelled,
+                tool_calls,
+            }
+        }
+        Err(err) => EchoOutcome {
+            stdout: truncate_utf8(&stdout, MAX_READ_BYTES),
+            return_value: None,
+            error: Some(err.to_string()),
+            cancelled,
+            tool_calls,
+        },
+    }
+}
+
+fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
+    // read(path) or read(path, start_line, end_line)
+    {
+        let env = env.clone();
+        prelude.add_fn("read", move |ctx| {
+            env.check_cancelled()?;
+            let (path_str, range) = match ctx.args() {
+                [KValue::Str(p)] => (p.as_str().to_string(), None),
+                [KValue::Str(p), KValue::Number(s), KValue::Number(e)] => {
+                    let start = i64::from(s).max(1) as usize;
+                    let end = i64::from(e).max(start as i64) as usize;
+                    (p.as_str().to_string(), Some((start, end)))
+                }
+                _ => {
+                    return Err("read expects (path: String) or (path: String, start_line: Number, end_line: Number)".into());
+                }
+            };
+
+            let id = env.next_call_id();
+            let title = match range {
+                Some((s, e)) => format!("read {path_str}:{s}-{e}"),
+                None => format!("read {path_str}"),
+            };
+            (env.on_tool)(ToolEvent::Start {
+                id: id.clone(),
+                name: "read".to_string(),
+                kind: ToolKind::Read,
+                title,
+                path: Some(path_str.clone()),
+                raw_input: json!({ "path": path_str, "range": range }),
+            });
+
+            match builtin_read(&env.root, &path_str, range) {
+                Ok(content) => {
+                    let preview = format!("read {} bytes", content.len());
+                    (env.on_tool)(ToolEvent::Finish {
+                        id,
+                        ok: true,
+                        output: preview,
+                        diff: None,
+                    });
+                    Ok(KValue::Str(content.into()))
+                }
+                Err(msg) => {
+                    (env.on_tool)(ToolEvent::Finish {
+                        id,
+                        ok: false,
+                        output: msg.clone(),
+                        diff: None,
+                    });
+                    Err(msg.into())
+                }
+            }
+        });
+    }
+
+    // edit(path, old_text, new_text)
+    {
+        let env = env.clone();
+        prelude.add_fn("edit", move |ctx| {
+            env.check_cancelled()?;
+            let (path_str, old_text, new_text) = match ctx.args() {
+                [KValue::Str(p), KValue::Str(old), KValue::Str(new)] => (
+                    p.as_str().to_string(),
+                    old.as_str().to_string(),
+                    new.as_str().to_string(),
+                ),
+                _ => {
+                    return Err(
+                        "edit expects (path: String, old_text: String, new_text: String)".into(),
+                    );
+                }
+            };
+
+            let id = env.next_call_id();
+            (env.on_tool)(ToolEvent::Start {
+                id: id.clone(),
+                name: "edit".to_string(),
+                kind: ToolKind::Edit,
+                title: format!("edit {path_str}"),
+                path: Some(path_str.clone()),
+                raw_input: json!({ "path": path_str, "old_text": old_text, "new_text": new_text }),
+            });
+
+            match builtin_edit(&env.root, &path_str, &old_text, &new_text) {
+                Ok((summary, diff)) => {
+                    (env.on_tool)(ToolEvent::Finish {
+                        id,
+                        ok: true,
+                        output: summary.clone(),
+                        diff: Some(diff),
+                    });
+                    Ok(KValue::Str(summary.into()))
+                }
+                Err(msg) => {
+                    (env.on_tool)(ToolEvent::Finish {
+                        id,
+                        ok: false,
+                        output: msg.clone(),
+                        diff: None,
+                    });
+                    Err(msg.into())
+                }
+            }
+        });
+    }
+
+    // run(command)
+    {
+        let env = env.clone();
+        prelude.add_fn("run", move |ctx| {
+            env.check_cancelled()?;
+            let command = match ctx.args() {
+                [KValue::Str(cmd)] => cmd.as_str().to_string(),
+                _ => return Err("run expects (command: String)".into()),
+            };
+
+            let id = env.next_call_id();
+            (env.on_tool)(ToolEvent::Start {
+                id: id.clone(),
+                name: "run".to_string(),
+                kind: ToolKind::Execute,
+                title: format!("run `{command}`"),
+                path: None,
+                raw_input: json!({ "command": command }),
+            });
+
+            match builtin_run(&env.root, &command, &env.cancelled) {
+                Ok(res) => {
+                    let mut output = format!("exit {}", res.status);
+                    if !res.stdout.trim().is_empty() {
+                        output.push('\n');
+                        output.push_str(res.stdout.trim_end());
+                    }
+                    if !res.stderr.trim().is_empty() {
+                        output.push_str("\nstderr:\n");
+                        output.push_str(res.stderr.trim_end());
+                    }
+                    (env.on_tool)(ToolEvent::Finish {
+                        id,
+                        ok: res.ok,
+                        output,
+                        diff: None,
+                    });
+
+                    let map = KMap::new();
+                    map.insert("ok", KValue::Bool(res.ok));
+                    map.insert("status", KValue::Number(res.status.into()));
+                    map.insert("stdout", KValue::Str(res.stdout.into()));
+                    map.insert("stderr", KValue::Str(res.stderr.into()));
+                    Ok(KValue::Map(map))
+                }
+                Err(msg) => {
+                    (env.on_tool)(ToolEvent::Finish {
+                        id,
+                        ok: false,
+                        output: msg.clone(),
+                        diff: None,
+                    });
+                    Err(msg.into())
+                }
+            }
+        });
+    }
+
+    // ask(prompt) or ask(prompt, system_prompt)
+    {
+        let env = env.clone();
+        prelude.add_fn("ask", move |ctx| {
+            env.check_cancelled()?;
+            let (prompt, system) = match ctx.args() {
+                [KValue::Str(p)] => (p.as_str().to_string(), None),
+                [KValue::Str(p), KValue::Str(sys)] => {
+                    (p.as_str().to_string(), Some(sys.as_str().to_string()))
+                }
+                _ => {
+                    return Err(
+                        "ask expects (prompt: String) or (prompt: String, system: String)".into(),
+                    );
+                }
+            };
+
+            let id = env.next_call_id();
+            let short: String = prompt.chars().take(60).collect();
+            (env.on_tool)(ToolEvent::Start {
+                id: id.clone(),
+                name: "ask".to_string(),
+                kind: ToolKind::Think,
+                title: format!("ask: {short}"),
+                path: None,
+                raw_input: json!({ "prompt": prompt, "system": system }),
+            });
+
+            let mut msgs = Vec::new();
+            if let Some(sys) = system {
+                msgs.push(ChatMessage::system(sys));
+            }
+            msgs.push(ChatMessage::user(prompt));
+
+            let mut noop = |_| {};
+            match env.client.chat(&msgs, &env.cancelled, &mut noop) {
+                Ok(resp) => {
+                    (env.on_tool)(ToolEvent::Finish {
+                        id,
+                        ok: true,
+                        output: truncate_utf8(&resp.text, 4096),
+                        diff: None,
+                    });
+                    Ok(KValue::Str(resp.text.into()))
+                }
+                Err(ChatError::Cancelled) => {
+                    (env.on_tool)(ToolEvent::Finish {
+                        id,
+                        ok: false,
+                        output: "cancelled".to_string(),
+                        diff: None,
+                    });
+                    Err("cancelled".into())
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    (env.on_tool)(ToolEvent::Finish {
+                        id,
+                        ok: false,
+                        output: msg.clone(),
+                        diff: None,
+                    });
+                    Err(msg.into())
+                }
+            }
+        });
+    }
+
+    // budget()
+    {
+        prelude.add_fn("budget", move |ctx| {
+            env.check_cancelled()?;
+            if !ctx.args().is_empty() {
+                return Err("budget expects no arguments".into());
+            }
+
+            let id = env.next_call_id();
+            (env.on_tool)(ToolEvent::Start {
+                id: id.clone(),
+                name: "budget".to_string(),
+                kind: ToolKind::Other,
+                title: "budget check".to_string(),
+                path: None,
+                raw_input: json!({}),
+            });
+
+            let snap = env.client.budget().snapshot();
+            let summary = format!(
+                "spent ${:.6} / ${:.2} (remaining ${:.6}, calls={}, in={}, cached={}, out={})",
+                snap.spent_usd,
+                snap.cap_usd,
+                snap.remaining_usd,
+                snap.calls,
+                snap.input_tokens,
+                snap.cached_tokens,
+                snap.output_tokens,
+            );
+            (env.on_tool)(ToolEvent::Finish {
+                id,
+                ok: snap.ok(),
+                output: summary,
+                diff: None,
+            });
+
+            let map = KMap::new();
+            map.insert("spent_usd", KValue::Number(snap.spent_usd.into()));
+            map.insert("remaining_usd", KValue::Number(snap.remaining_usd.into()));
+            map.insert("cap_usd", KValue::Number(snap.cap_usd.into()));
+            map.insert(
+                "input_tokens",
+                KValue::Number((snap.input_tokens as i64).into()),
+            );
+            map.insert(
+                "cached_tokens",
+                KValue::Number((snap.cached_tokens as i64).into()),
+            );
+            map.insert(
+                "output_tokens",
+                KValue::Number((snap.output_tokens as i64).into()),
+            );
+            map.insert("calls", KValue::Number((snap.calls as i64).into()));
+            map.insert("ok", KValue::Bool(snap.ok()));
+            Ok(KValue::Map(map))
+        });
+    }
+}
+
+fn resolve_existing_in_root(canon_root: &Path, requested: &str) -> Result<PathBuf, String> {
+    if requested.trim().is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+    let req_path = Path::new(requested);
+    let candidate = if req_path.is_absolute() {
+        req_path.to_path_buf()
+    } else {
+        // Reject explicit parent escapes early for clearer messages.
+        for comp in req_path.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err(format!("path escapes workspace: {requested}"));
+            }
+        }
+        canon_root.join(req_path)
+    };
+    let canonical =
+        fs::canonicalize(&candidate).map_err(|e| format!("cannot access {requested}: {e}"))?;
+    if !canonical.starts_with(canon_root) {
+        return Err(format!("path outside workspace: {requested}"));
+    }
+    Ok(canonical)
+}
+
+fn builtin_read(
+    canon_root: &Path,
+    path_str: &str,
+    range: Option<(usize, usize)>,
+) -> Result<String, String> {
+    let target = resolve_existing_in_root(canon_root, path_str)?;
+    let meta = fs::metadata(&target).map_err(|e| format!("stat failed for {path_str}: {e}"))?;
+    if meta.is_dir() {
+        let mut entries = Vec::new();
+        let read_dir =
+            fs::read_dir(&target).map_err(|e| format!("failed to list {path_str}: {e}"))?;
+        for entry in read_dir {
+            let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                entries.push(format!("{name}/"));
+            } else {
+                entries.push(name);
+            }
+        }
+        entries.sort();
+        return Ok(entries.join("\n"));
+    }
+
+    let content =
+        fs::read_to_string(&target).map_err(|e| format!("failed to read {path_str}: {e}"))?;
+
+    let selected = if let Some((start, end)) = range {
+        let lines: Vec<&str> = content.lines().collect();
+        let start_idx = start.saturating_sub(1).min(lines.len());
+        let end_idx = end.min(lines.len());
+        lines[start_idx..end_idx].join("\n")
+    } else {
+        content
+    };
+
+    Ok(truncate_utf8(&selected, MAX_READ_BYTES))
+}
+
+fn builtin_edit(
+    canon_root: &Path,
+    path_str: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<(String, ToolDiff), String> {
+    if old_text.is_empty() {
+        return Err("edit failed: old_text must not be empty".to_string());
+    }
+    let target = resolve_existing_in_root(canon_root, path_str)?;
+    let original =
+        fs::read_to_string(&target).map_err(|e| format!("failed to read {path_str}: {e}"))?;
+
+    let matches = original.matches(old_text).count();
+    if matches == 0 {
+        return Err(format!("edit failed: old_text not found in {path_str}"));
+    }
+    if matches > 1 {
+        return Err(format!(
+            "edit failed: old_text matched {matches} times in {path_str}; provide more context for a unique match"
+        ));
+    }
+
+    let updated = original.replacen(old_text, new_text, 1);
+    fs::write(&target, &updated).map_err(|e| format!("failed to write {path_str}: {e}"))?;
+
+    let old_lines = old_text.lines().count();
+    let new_lines = new_text.lines().count();
+    let summary = format!("edited {path_str} ({old_lines} -> {new_lines} lines)");
+    let diff = ToolDiff {
+        path: target.to_string_lossy().to_string(),
+        old_text: original,
+        new_text: updated,
+    };
+    Ok((summary, diff))
+}
+
+struct RunResult {
+    ok: bool,
+    status: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn builtin_run(
+    canon_root: &Path,
+    command: &str,
+    cancelled: &AtomicBool,
+) -> Result<RunResult, String> {
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(canon_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn command: {e}"))?;
+
+    let mut child_stdout = child.stdout.take();
+    let mut child_stderr = child.stderr.take();
+
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = child_stdout {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = child_stderr {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err("cancelled".to_string());
+        }
+        if start.elapsed() > DEFAULT_RUN_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(format!(
+                "command timed out after {}s",
+                DEFAULT_RUN_TIMEOUT.as_secs()
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting on command: {e}"));
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let stdout = truncate_utf8(
+        &String::from_utf8_lossy(&stdout_bytes),
+        MAX_CMD_OUTPUT_BYTES,
+    );
+    let stderr = truncate_utf8(
+        &String::from_utf8_lossy(&stderr_bytes),
+        MAX_CMD_OUTPUT_BYTES,
+    );
+    let code = status.code().unwrap_or(-1);
+
+    Ok(RunResult {
+        ok: status.success(),
+        status: code,
+        stdout,
+        stderr,
+    })
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n...[truncated {} bytes]",
+        &s[..end],
+        s.len().saturating_sub(end)
+    )
+}

@@ -1,19 +1,122 @@
+use std::io::{self, BufReader};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+
+use kodama::acp;
+use kodama::budget::{Budget, HARD_SPEND_CAP_USD};
+use kodama::together::{
+    DEFAULT_BASE_URL, DEFAULT_MODEL, SecretKey, TogetherClient, TogetherConfig,
+};
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match args.as_slice() {
-        [arg] if arg == "--version" || arg == "-V" => {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V") if args.len() == 1 => {
             println!("kodama {}", kodama::VERSION);
             ExitCode::SUCCESS
         }
-        [] => {
-            println!("Kodama is an early prototype. Use --version to print its version.");
+        Some("--help" | "-h") | None => {
+            print_usage();
             ExitCode::SUCCESS
         }
+        Some("acp" | "--acp") => match run_acp(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[kodama] error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
-            eprintln!("Usage: kodama [--version]");
+            eprintln!("Unknown arguments. Use `kodama --help` for usage.");
             ExitCode::FAILURE
         }
     }
+}
+
+fn print_usage() {
+    println!(
+        "kodama {} — minimal Echo coding agent over ACP v1\n\
+         \n\
+         Usage:\n\
+           kodama --version\n\
+           kodama acp [--model <id>] [--key-file <path>] [--base-url <url>] [--max-usd <amount>]\n\
+         \n\
+         Notes:\n\
+           Default model: {DEFAULT_MODEL}\n\
+           Hard spend cap: ${HARD_SPEND_CAP_USD:.2} total (cannot be raised by CLI flags)",
+        kodama::VERSION
+    );
+}
+
+fn run_acp(args: &[String]) -> Result<(), String> {
+    let mut model = std::env::var("KODAMA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+    let mut base_url =
+        std::env::var("KODAMA_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
+    let mut key_file: Option<PathBuf> = None;
+    let mut max_usd = HARD_SPEND_CAP_USD;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model = args
+                    .get(i)
+                    .ok_or_else(|| "--model requires a value".to_string())?
+                    .clone();
+            }
+            "--base-url" => {
+                i += 1;
+                base_url = args
+                    .get(i)
+                    .ok_or_else(|| "--base-url requires a value".to_string())?
+                    .clone();
+            }
+            "--key-file" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or_else(|| "--key-file requires a value".to_string())?;
+                key_file = Some(PathBuf::from(p));
+            }
+            "--max-usd" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "--max-usd requires a value".to_string())?;
+                max_usd = raw
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --max-usd value '{raw}': {e}"))?;
+            }
+            other => return Err(format!("unknown acp flag: {other}")),
+        }
+        i += 1;
+    }
+
+    let key_path = match key_file {
+        Some(p) => p,
+        None => SecretKey::default_path()?,
+    };
+    let api_key = SecretKey::from_file(&key_path)?;
+    let budget = Budget::new(max_usd);
+
+    eprintln!(
+        "[kodama] ACP v1 server ready (model={}, cap=${:.2})",
+        model,
+        budget.snapshot().cap_usd
+    );
+
+    let client = Arc::new(TogetherClient::new(TogetherConfig {
+        base_url,
+        model,
+        api_key,
+        budget,
+        max_tokens: None,
+        temperature: Some(0.2),
+    }));
+
+    let stdin = BufReader::new(io::stdin());
+    let stdout = io::stdout();
+    acp::serve(stdin, stdout, client).map_err(|e| format!("ACP I/O error: {e}"))
 }
