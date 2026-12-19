@@ -513,7 +513,14 @@ impl Streams {
             .entries()?
             .into_iter()
             .find(|(key, _)| key == id)
-            .ok_or_else(|| io::Error::other("unknown session"))?
+            .ok_or_else(|| {
+                let message = if id.starts_with("kodama-session-") {
+                    "This older thread reused a temporary ID. Import saved Kodama conversations from Thread History and open the imported copy. Threads without a saved stream cannot be restored."
+                } else {
+                    "No saved Kodama stream matches this thread. Check the agent and stream directory. Empty threads are saved only after the first message."
+                };
+                io::Error::other(message)
+            })?
             .1;
         let fresh = !self.logs.contains_key(id);
         let (file, _, _, body) = self.inspect(&path, Some(cwd), true, fresh)?;

@@ -782,6 +782,13 @@ fn acp_history_replays_before_load_and_continues_after_restart() {
     assert!(make().load(&sid, cwd).is_err());
     drop(store);
     assert!(make().load("../fake", cwd).is_err());
+    assert!(
+        make()
+            .load("kodama-session-1", cwd)
+            .unwrap_err()
+            .to_string()
+            .contains("temporary ID")
+    );
     assert!(make().load(&sid, "/other").is_err());
     assert!(
         make().list(&json!({"cwd":"/other"})).unwrap()["sessions"]
