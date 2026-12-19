@@ -5,6 +5,8 @@ pub mod agent;
 pub mod budget;
 pub mod echo;
 pub mod prompt;
+/// Records visible ACP turns in a per-agent Markdown log.
+pub mod stream;
 pub mod together;
 
 /// The package version shared by the library and command-line binary.
