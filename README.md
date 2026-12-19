@@ -159,6 +159,33 @@ anchor and preserves the original boundary newline. `insert_before` and
 `insert_after` take a third argument containing a unique anchor string.
 All modes reuse the ordinary file operations and their version checks.
 
+## Editing several files in one Echo call
+
+Open or read each existing file in the session. Pass a sequence of
+path, old text and replacement triples to `batch`.
+
+```echo
+batch 'src/lib.rs', 'fn old_name(', 'fn new_name(', 'tests/check.rs', 'old_name()', 'new_name()'
+```
+
+All matches must be unique and non-overlapping in the original files.
+Repeat a path to edit it again in the same call. The maximum is 64 triples
+and 8 MiB of original files plus replacement text. Hard-linked originals
+are rejected. Zed gets one tool result with a diff for each file.
+
+Kodama locks both old and replacement files, checks session versions,
+stages adjacent temporary files and keeps the originals as hard links.
+It rechecks the originals before publishing. Failed validation leaves
+file contents alone. Cancellation or an error during publication triggers
+reverse-order rollback. If another writer changed a published file,
+Kodama reports a recovery path instead of overwriting that edit.
+
+Each rename is atomic. Readers can observe intermediate states across
+files. Advisory locks require cooperation, and a process or machine crash
+can leave a partial change and adjacent `.kodama-batch-*.bak` files.
+Inspect those backups before retrying. This operation creates no Git
+commit or Kide snapshot.
+
 ## Editing Markdown fields
 
 After opening or reading a Markdown file, use

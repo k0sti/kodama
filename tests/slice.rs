@@ -1028,3 +1028,109 @@ fn round_warning_expires_after_finish() {
     assert!(seen[1].last().unwrap().content.contains("Last round"));
     assert!(!seen[2].iter().any(|m| m.content.contains("Last round")));
 }
+
+#[test]
+fn batch_missing_match_keeps_both_files() {
+    let dir = TempDir::new("batch");
+    let (cfg, _) = make_echo_cfg(&dir, MockClient::new(vec![]));
+    fs::write(dir.0.join("a.txt"), "draft").unwrap();
+    fs::write(dir.0.join("b.txt"), "draft").unwrap();
+    let result = run_echo_block(
+        "batch 'a.txt', 'draft', 'ready', 'b.txt', 'missing', 'ready'",
+        &cfg,
+    );
+    assert!(result.error.is_some());
+    assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "draft");
+    assert_eq!(fs::read_to_string(dir.0.join("b.txt")).unwrap(), "draft");
+}
+
+#[test]
+fn batch_groups_aliases_and_reports_one_call_with_each_diff() {
+    let dir = TempDir::new("batch-success");
+    let (cfg, events) = make_echo_cfg(&dir, MockClient::new(vec![]));
+    fs::write(dir.0.join("a"), "a b").unwrap();
+    fs::write(dir.0.join("b"), "λ").unwrap();
+    let result = run_echo_block("batch 'a', 'a', 'b', './a', 'b', 'c', 'b', 'λ', 'ö'", &cfg);
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(fs::read_to_string(dir.0.join("a")).unwrap(), "b c");
+    assert_eq!(fs::read_to_string(dir.0.join("b")).unwrap(), "ö");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    let events = events.lock().unwrap();
+    let [
+        ToolEvent::Start { id, name, .. },
+        ToolEvent::BatchFinish { id: end, diffs, .. },
+    ] = events.as_slice()
+    else {
+        panic!("expected a grouped batch")
+    };
+    assert_eq!(name, "batch");
+    assert_eq!(id, end);
+    assert_eq!(diffs.len(), 2);
+    assert_eq!(diffs[0].old_text, "a b");
+    assert_eq!(diffs[1].new_text, "ö");
+}
+
+#[test]
+fn batch_rejects_bad_arguments_conflicts_and_busy_files() {
+    let dir = TempDir::new("batch-invalid");
+    let (cfg, _) = make_echo_cfg(&dir, MockClient::new(vec![]));
+    fs::write(dir.0.join("a"), "abc").unwrap();
+    fs::write(dir.0.join("b"), "yes yes").unwrap();
+    for script in [
+        "batch 'a', 'ab', 'x', 'a', 'bc', 'y'",
+        "batch 'a', 'a', 'x', 'b', 'yes', 'no'",
+        "batch 'a', 'a', 'x', '../outside', 'a', 'b'",
+        "batch 'a', 'a', 'x', 'b'",
+        "batch 'a', '', 'x'",
+    ] {
+        assert!(run_echo_block(script, &cfg).error.is_some(), "{script}");
+    }
+    let busy = fs::File::open(dir.0.join("b")).unwrap();
+    busy.try_lock().unwrap();
+    assert!(
+        run_echo_block("batch 'a','abc','x','b','yes yes','z'", &cfg)
+            .error
+            .unwrap()
+            .contains("busy")
+    );
+    assert_eq!(fs::read_to_string(dir.0.join("a")).unwrap(), "abc");
+    assert_eq!(fs::read_to_string(dir.0.join("b")).unwrap(), "yes yes");
+}
+
+#[test]
+fn batch_checks_every_snapshot_and_refreshes_on_success() {
+    use kodama::agent::AgentSession;
+    let dir = TempDir::new("batch-snapshots");
+    let a = dir.0.join("a");
+    let b = dir.0.join("b");
+    fs::write(&a, "draft").unwrap();
+    fs::write(&b, "draft").unwrap();
+    let mock = MockClient::new(vec![
+        "```echo\nopen 'a'\nbatch 'a','draft','bad','b','draft','bad'\n```",
+        "```echo\nopen 'b'\nfinish 'opened'\n```",
+        "```echo\nbatch 'a','draft','bad','b','draft','bad'\n```",
+        "```echo\nfinish 'conflict'\n```",
+        "```echo\nopen 'b'\nbatch 'a','draft','done','b','draft','done'\nappend 'a','!'\nappend 'b','!'\nfinish 'ok'\n```",
+    ]);
+    let mut session = AgentSession::new(dir.0.clone(), mock).echo_only();
+    let mut run = || {
+        session
+            .run_turn("change", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+            .unwrap()
+    };
+    run();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "draft");
+    fs::write(&b, "draft by peer").unwrap();
+    run();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "draft");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "draft by peer");
+    run();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "done!");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "done by peer!");
+    assert!(
+        session
+            .messages()
+            .iter()
+            .any(|m| m.content.contains("stale file"))
+    );
+}

@@ -536,36 +536,9 @@ fn emit_loop_event(writer: &JsonRpcWriter, session_id: &str, event: LoopEvent) {
             ok,
             output,
             diff,
-        }) => {
-            let mut content = Vec::new();
-            if let Some(d) = diff {
-                content.push(json!({
-                    "type": "diff",
-                    "path": d.path,
-                    "oldText": d.old_text,
-                    "newText": d.new_text,
-                }));
-            }
-            content.push(json!({
-                "type": "content",
-                "content": {
-                    "type": "text",
-                    "text": output,
-                }
-            }));
-            writer.send_session_update(
-                session_id,
-                json!({
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": id,
-                    "status": if ok { "completed" } else { "failed" },
-                    "content": content,
-                    "rawOutput": {
-                        "ok": ok,
-                        "output": output,
-                    },
-                }),
-            );
+        }) => send_tool_result(writer, session_id, id, ok, output, diff),
+        LoopEvent::Tool(ToolEvent::BatchFinish { id, output, diffs }) => {
+            send_tool_result(writer, session_id, id, true, output, diffs)
         }
         LoopEvent::Usage { used, size, budget } => {
             writer.send_session_update(
@@ -582,4 +555,43 @@ fn emit_loop_event(writer: &JsonRpcWriter, session_id: &str, event: LoopEvent) {
             );
         }
     }
+}
+
+fn send_tool_result(
+    writer: &JsonRpcWriter,
+    session_id: &str,
+    id: String,
+    ok: bool,
+    output: String,
+    diffs: impl IntoIterator<Item = crate::echo::ToolDiff>,
+) {
+    let mut content = Vec::new();
+    for d in diffs {
+        content.push(json!({
+            "type": "diff",
+            "path": d.path,
+            "oldText": d.old_text,
+            "newText": d.new_text,
+        }));
+    }
+    content.push(json!({
+        "type": "content",
+        "content": {
+            "type": "text",
+            "text": output,
+        }
+    }));
+    writer.send_session_update(
+        session_id,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "status": if ok { "completed" } else { "failed" },
+            "content": content,
+            "rawOutput": {
+                "ok": ok,
+                "output": output,
+            },
+        }),
+    );
 }

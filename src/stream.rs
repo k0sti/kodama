@@ -217,6 +217,7 @@ impl Streams {
                         Some(
                             "send"
                                 | "reply"
+                                | "batch"
                                 | "edit"
                                 | "create"
                                 | "set"

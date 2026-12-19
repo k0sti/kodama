@@ -1,3 +1,4 @@
+mod batch;
 use crate::context::{Node, View};
 use std::collections::HashMap;
 use std::fs;
@@ -52,6 +53,11 @@ pub struct ToolDiff {
 
 #[derive(Debug, Clone)]
 pub enum ToolEvent {
+    BatchFinish {
+        id: String,
+        output: String,
+        diffs: Vec<ToolDiff>,
+    },
     Start {
         id: String,
         name: String,
@@ -632,6 +638,7 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
         });
     }
 
+    batch::register(prelude, env.clone());
     let mut file = file;
     for action in [
         "target",
@@ -1041,6 +1048,21 @@ fn unique(text: &str, needle: &str) -> Result<std::ops::Range<usize>, String> {
     Ok(start..start + needle.len())
 }
 
+fn apply_replacements(
+    original: &str,
+    mut changes: Vec<(std::ops::Range<usize>, &str)>,
+) -> Result<String, String> {
+    changes.sort_by_key(|(r, _)| r.start);
+    if changes.windows(2).any(|w| w[0].0.end > w[1].0.start) {
+        return Err("overlapping edits".into());
+    }
+    let mut updated = original.to_owned();
+    for (range, text) in changes.iter().rev() {
+        updated.replace_range(range.clone(), text);
+    }
+    Ok(updated)
+}
+
 fn builtin_edit(
     env: &BuiltinEnv,
     path_str: &str,
@@ -1112,17 +1134,11 @@ fn builtin_edit(
         }
         _ => return Err(format!("invalid arguments for {action}")),
     }
-    changes.sort_by_key(|(r, _)| r.start);
-    if changes.windows(2).any(|w| w[0].0.end > w[1].0.start) {
-        return Err("overlapping edits".into());
-    }
-    let mut updated = original.clone();
-    for (range, text) in changes.iter().rev() {
-        updated.replace_range(range.clone(), text);
-    }
+    let count = changes.len();
+    let updated = apply_replacements(&original, changes)?;
     let summary = format!(
         "{action} {path_str} ({} changes, {} bytes)",
-        changes.len(),
+        count,
         updated.len()
     );
     if updated != original {
