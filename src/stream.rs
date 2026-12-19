@@ -211,6 +211,7 @@ impl Streams {
                                 | "reply"
                                 | "edit"
                                 | "create"
+                                | "set"
                                 | "append"
                                 | "insert_before"
                                 | "insert_after"

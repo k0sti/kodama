@@ -579,6 +579,7 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
     for action in [
         "edit",
         "create",
+        "set",
         "append",
         "insert_before",
         "insert_after",
@@ -1007,6 +1008,15 @@ fn builtin_edit(
             for pair in pairs.as_chunks::<2>().0 {
                 changes.push((unique(&original, pair[0])?, pair[1]));
             }
+        }
+        ("set", [key, value]) => {
+            if target.extension().and_then(|ext| ext.to_str()) != Some("md") {
+                return Err("set requires a Markdown file".into());
+            }
+            if !crate::frontmatter::simple(value) {
+                return Err("expected a simple unquoted scalar".into());
+            }
+            changes.push((crate::frontmatter::field_range(&original, key)?, *value));
         }
         ("append", [text]) => changes.push((original.len()..original.len(), *text)),
         ("insert_before" | "insert_after", [needle, text]) => {

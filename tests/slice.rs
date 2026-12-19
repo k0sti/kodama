@@ -862,3 +862,26 @@ fn legacy_pagination_and_interrupted_turn() {
     drop(store);
     assert_eq!(make().load(id, "/project").unwrap().len(), 2);
 }
+
+#[test]
+fn echo_set_changes_only_the_frontmatter_scalar() {
+    let dir = TempDir::new("set");
+    let (cfg, _) = make_echo_cfg(&dir, MockClient::new(vec![]));
+    let path = dir.0.join("card.md");
+    let original = "---\r\nstatus:  active  \r\ntags: []\r\n---\r\nstatus: active\r\n";
+    fs::write(&path, original).unwrap();
+    for script in [
+        "set 'card.md', 'missing', 'ready'",
+        "set 'card.md', 'status', 'bad\\nother: key'",
+        "set 'card.md', 'tags', 'ready'",
+    ] {
+        assert!(run_echo_block(script, &cfg).error.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+    let out = run_echo_block("set 'card.md', 'status', 'in-review'", &cfg);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        original.replacen("active", "in-review", 1)
+    );
+}

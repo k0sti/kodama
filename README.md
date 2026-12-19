@@ -133,6 +133,16 @@ files before editing them again. Loading never runs archived code or
 restores credentials, file snapshots, or live peer queues. Streams over
 16 MiB are excluded. Saving is opt-in for the standalone CLI.
 
+## Editing Markdown fields
+
+After opening or reading a Markdown file, use
+`set 'card.md', 'status', 'in-review'` to update an existing plain
+frontmatter scalar. The current and new values must start with an ASCII
+letter or digit and contain only ASCII letters, digits, dots, underscores
+or hyphens. The command preserves surrounding whitespace and the body.
+It rejects missing or duplicate target fields, quoted target values and
+indented frontmatter. Reopen stale files before retrying.
+
 ## Echo messaging
 
 Echo-only sessions sharing a workspace in one server can discover each
