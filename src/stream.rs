@@ -60,22 +60,19 @@ impl Streams {
         fs::create_dir_all(&self.root)?;
         let time = now();
         for n in 0..100 {
-            let dir = self
-                .root
-                .join(format!("zed-{time}-{}-{n}", std::process::id()));
-            match fs::create_dir(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-            let path = dir.join("stream.md");
+            let short_id = std::process::id().wrapping_add(n);
+            let path = self.root.join(format!("{time}-{short_id:06x}.md"));
             let mut opts = OpenOptions::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            let mut f = opts.create_new(true).write(true).open(&path)?;
+            let mut f = match opts.create_new(true).write(true).open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
             writeln!(f, "# {} · Zed\n", self.name)?;
             return Ok(Stream {
                 path,
