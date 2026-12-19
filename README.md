@@ -114,6 +114,35 @@ running spend before each request and accounts for usage afterwards.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the short development loop and DCO
 sign-off requirements.
 
+## Resuming ACP conversations
+
+Set `KODAMA_STREAM_DIR` to a private, persistent directory to enable
+`session/list` and `session/load` in the CLI. Keep this directory outside the
+agent's writable project. Embedders can pass a `Streams` instance to
+`acp::serve_with_history`. A sandboxed host can keep the journal outside the
+worker. Use a separate directory for each trust boundary.
+
+The first prompt creates a Markdown stream. The session ID stays stable
+across restarts. Listing supports an absolute `cwd` filter and pages of 50
+sessions. A host can use `with_legacy_cwd` to associate older streams with
+a project. Only one server can hold a writable session at a time.
+
+Loading replays visible messages and recorded action receipts before the
+ACP response. The model receives up to 48 KiB of recent dialogue. Reopen
+files before editing them again. Loading never runs archived code or
+restores credentials, file snapshots, or live peer queues. Streams over
+16 MiB are excluded. Saving is opt-in for the standalone CLI.
+
+## Echo messaging
+
+Echo-only sessions sharing a workspace in one server can discover each
+other with `agents()` and identify themselves with `whoami()`. Use
+`send 'peer', 'question'` to queue a message. The recipient sees pending
+messages on its next model call. Use `ms = inbox()` to consume them, then
+`reply ms[0].id, 'answer'` to respond to the original sender. Messages are
+limited to 1024 bytes each and eight pending per recipient. An idle peer
+needs a turn before it can answer.
+
 ## License
 
 Copyright 2026 Kosti Rytkönen and Kodama contributors. Licensed under either

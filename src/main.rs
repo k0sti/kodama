@@ -145,6 +145,14 @@ fn run_acp(args: &[String]) -> Result<(), String> {
 
     let stdin = BufReader::new(io::stdin());
     let stdout = io::stdout();
-    acp::serve_with_output(stdin, stdout, client, echo_only)
+    let history = std::env::var_os("KODAMA_STREAM_DIR")
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            kodama::stream::Streams::new(
+                std::path::Path::new(&p),
+                if echo_only { "Kodama Echo" } else { "Kodama" },
+            )
+        });
+    acp::serve_with_history(stdin, stdout, client, echo_only, |p, _| Ok(p), history)
         .map_err(|e| format!("ACP I/O error: {e}"))
 }

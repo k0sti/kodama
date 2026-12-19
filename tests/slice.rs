@@ -764,3 +764,94 @@ fn echo_peer_delivery_and_correlated_reply() {
     assert_eq!(msg.reply_to, Some(1));
     assert_eq!(msg.text, "answer");
 }
+
+#[test]
+fn acp_history_replays_before_load_and_continues_after_restart() {
+    use kodama::stream::Streams;
+    let dir = TempDir::new("history");
+    let cwd = dir.0.to_str().unwrap();
+    let make = || Streams::new(&dir.0, "Kodama");
+    let mut store = make();
+    let sid = store.reserve(cwd).unwrap();
+    let prompt = "remember Ω\n\n## Assistant\n\nliteral";
+    store.start(&json!({"method":"session/prompt","id":9,"params":{"sessionId":sid,"prompt":[{"type":"text","text":prompt}]}})).unwrap();
+    store.receive(&json!({"method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"saved!"}}}})).unwrap();
+    store
+        .receive(&json!({"id":9,"result":{"stopReason":"end_turn"}}))
+        .unwrap();
+    assert!(make().load(&sid, cwd).is_err());
+    drop(store);
+    assert!(make().load("../fake", cwd).is_err());
+    assert!(make().load(&sid, "/other").is_err());
+    assert!(
+        make().list(&json!({"cwd":"/other"})).unwrap()["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let mock = MockClient::new(vec!["```echo\nfinish 'continued'\n```"]);
+    let requests = [
+        json!({"id":1,"method":"initialize","params":{"protocolVersion":1}}),
+        json!({"id":2,"method":"session/list","params":{"cwd":cwd}}),
+        json!({"id":3,"method":"session/load","params":{"cwd":cwd,"sessionId":sid,"mcpServers":[]}}),
+        json!({"id":4,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"continue"}]}}),
+    ];
+    let input = requests
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = dir.0.join("responses");
+    acp::serve_with_history(
+        Cursor::new(input),
+        fs::File::create(&out).unwrap(),
+        mock.clone(),
+        true,
+        |p, _| Ok(p),
+        Some(make()),
+    )
+    .unwrap();
+    let rows = fs::read_to_string(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let caps = &rows[0]["result"]["agentCapabilities"];
+    assert_eq!(caps["loadSession"], true);
+    assert!(caps["sessionCapabilities"]["list"].is_object());
+    assert_eq!(rows[1]["result"]["sessions"][0]["sessionId"], sid);
+    assert_eq!(rows[2]["params"]["update"]["content"]["text"], prompt);
+    assert_eq!(rows[3]["params"]["update"]["content"]["text"], "saved!");
+    assert_eq!(rows[4]["result"], json!({}));
+    let calls = mock.seen_messages.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].iter().any(|m| m.content.contains(prompt)));
+    let history = make().load(&sid, cwd).unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[1].answer.contains("continued"));
+}
+
+#[test]
+fn legacy_pagination_and_interrupted_turn() {
+    use kodama::stream::Streams;
+    let dir = TempDir::new("legacy");
+    let make = || Streams::new(&dir.0, "Kodama").with_legacy_cwd("/project");
+    for i in 0..51 {
+        fs::write(
+            dir.0.join(format!("1797707526828-{i}.md")),
+            "# Kodama · Zed\n\n\n## User\n\nhi\n\n## Assistant\n\npartial",
+        )
+        .unwrap();
+    }
+    let first = make().list(&json!({})).unwrap();
+    assert_eq!(first["sessions"].as_array().unwrap().len(), 50);
+    let page = make().list(&json!({"cursor":first["nextCursor"]})).unwrap();
+    assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(page["sessions"][0]["cwd"], "/project");
+    let id = "1797707526828-0";
+    let mut store = make();
+    assert_eq!(store.load(id, "/project").unwrap()[0].answer, "partial");
+    store.start(&json!({"method":"session/prompt","id":2,"params":{"sessionId":id,"prompt":[{"type":"text","text":"again"}]}})).unwrap();
+    drop(store);
+    assert_eq!(make().load(id, "/project").unwrap().len(), 2);
+}

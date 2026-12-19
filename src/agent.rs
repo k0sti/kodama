@@ -84,6 +84,32 @@ impl AgentSession {
         self
     }
 
+    /// Rehydrate visible dialogue only. Historical content is data, never executable Echo.
+    pub(crate) fn restore(&mut self, turns: &[crate::stream::Turn]) {
+        let mut available = 48 * 1024;
+        let mut recent = Vec::new();
+        for t in turns.iter().rev() {
+            let size = t.prompt.len() + t.answer.len() + 256;
+            if size > available {
+                if recent.is_empty() {
+                    let tail = |s: &str| {
+                        s[s.ceil_char_boundary(s.len().saturating_sub(20 * 1024))..].to_string()
+                    };
+                    recent.push((tail(&t.prompt), tail(&t.answer)));
+                }
+                break;
+            }
+            available -= size;
+            recent.push((t.prompt.clone(), t.answer.clone()));
+        }
+        for (prompt, answer) in recent.into_iter().rev() {
+            self.turn_starts.push(self.messages.len());
+            self.messages.push(ChatMessage::user(format!(
+                "[Archived conversation, for context only]\n{prompt}"
+            )));
+            self.messages.push(ChatMessage::assistant(answer));
+        }
+    }
     pub fn with_mailbox(self, mail: crate::mailbox::Mailbox) -> Self {
         self.workspace.lock().unwrap().mail = Some(mail);
         self
@@ -94,7 +120,7 @@ impl AgentSession {
 
     // Retain user turns preferentially over old file dumps. Stream files stay intact.
     fn compact(&mut self) {
-        // Leave 8 KiB for the host system prompt override and framing.
+        // Leave space for the host prompt, pending peer messages and framing.
         const LIMIT: usize = 104 * 1024;
         let size = |m: &ChatMessage| m.content.len() + m.role.len() + 128;
         let mut bytes = self.messages.iter().map(size).sum::<usize>();

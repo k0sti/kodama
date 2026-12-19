@@ -58,17 +58,24 @@ struct SessionSlot {
 
 #[derive(Clone)]
 struct JsonRpcWriter {
+    history: Option<Arc<Mutex<crate::stream::Streams>>>,
     out: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 
 impl JsonRpcWriter {
     fn new<W: Write + Send + 'static>(writer: W) -> Self {
         Self {
+            history: None,
             out: Arc::new(Mutex::new(Box::new(writer))),
         }
     }
 
     fn send(&self, msg: &Value) {
+        if let Some(logs) = &self.history
+            && let Err(e) = logs.lock().unwrap().receive(msg)
+        {
+            eprintln!("Session log failed: {e}");
+        }
         let mut guard = self.out.lock().expect("acp stdout mutex poisoned");
         if let Ok(line) = serde_json::to_string(msg) {
             let _ = writeln!(guard, "{line}");
@@ -136,7 +143,19 @@ pub fn serve_with_workspace<R: BufRead, W: Write + Send + 'static>(
     echo_only: bool,
     workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
 ) -> std::io::Result<()> {
-    let writer = JsonRpcWriter::new(writer);
+    serve_with_history(reader, writer, client, echo_only, workspace, None)
+}
+/// Supply a trusted host-side stream directory to enable durable ACP history.
+pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
+    reader: R,
+    writer: W,
+    client: Arc<dyn ChatClient>,
+    echo_only: bool,
+    workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
+    history: Option<crate::stream::Streams>,
+) -> std::io::Result<()> {
+    let mut writer = JsonRpcWriter::new(writer);
+    writer.history = history.map(|h| Arc::new(Mutex::new(h)));
     let sessions: Arc<Mutex<HashMap<String, Arc<SessionSlot>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let mut scopes = HashMap::<PathBuf, crate::mailbox::Mailboxes>::new();
@@ -177,7 +196,7 @@ pub fn serve_with_workspace<R: BufRead, W: Write + Send + 'static>(
                             json!({
                                 "protocolVersion": ACP_PROTOCOL_VERSION,
                                 "agentCapabilities": {
-                                    "loadSession": false,
+                                    "loadSession":writer.history.is_some(), "sessionCapabilities":if writer.history.is_some(){json!({"list":{}})}else{json!({})},
                                     "promptCapabilities": {
                                         "image": false,
                                         "audio": false,
@@ -202,9 +221,25 @@ pub fn serve_with_workspace<R: BufRead, W: Write + Send + 'static>(
                     }
                 }
             }
-            "session/new" => {
+            "session/list" if writer.history.is_some() => {
                 let Some(id) = req.id else { continue };
-                match serde_json::from_value::<NewSessionParams>(req.params) {
+                let result = writer
+                    .history
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .list(&req.params);
+                match result {
+                    Ok(data) => writer.send_result(id, data),
+                    Err(e) => writer.send_error(id, -32602, e.to_string()),
+                }
+            }
+            "session/new" | "session/load" => {
+                let Some(id) = req.id else { continue };
+                let loading = req.method == "session/load";
+                let requested = req.params["sessionId"].as_str().unwrap_or_default();
+                match serde_json::from_value::<NewSessionParams>(req.params.clone()) {
                     Ok(params) => {
                         let num = next_session_id.fetch_add(1, Ordering::SeqCst);
                         let cwd = match workspace(PathBuf::from(&params.cwd), num) {
@@ -222,7 +257,44 @@ pub fn serve_with_workspace<R: BufRead, W: Write + Send + 'static>(
                             );
                             continue;
                         }
-                        let session_id = format!("kodama-session-{num}");
+                        let setup = if let Some(history) = &writer.history {
+                            let mut h = history.lock().unwrap();
+                            if loading {
+                                h.load(requested, &params.cwd)
+                                    .map(|turns| (requested.to_string(), turns))
+                            } else {
+                                h.reserve(&params.cwd).map(|key| (key, vec![]))
+                            }
+                        } else if loading {
+                            Err(std::io::Error::other("history is disabled"))
+                        } else {
+                            Ok((format!("kodama-session-{num}"), vec![]))
+                        };
+                        let (session_id, turns) = match setup {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                writer.send_error(id, -32602, e.to_string());
+                                continue;
+                            }
+                        };
+                        let replay = |id| {
+                            for t in &turns {
+                                for (kind, text) in [
+                                    ("user_message_chunk", &t.prompt),
+                                    ("agent_message_chunk", &t.answer),
+                                ] {
+                                    if !text.is_empty() {
+                                        writer.send_session_update(&session_id,json!({"sessionUpdate":kind,"content":{"type":"text","text":text}}));
+                                    }
+                                }
+                            }
+                            writer.send_result(id, json!({}));
+                        };
+                        if loading && sessions.lock().unwrap().contains_key(&session_id) {
+                            replay(id);
+                            continue;
+                        }
+
                         let mut agent = AgentSession::new(cwd.clone(), client.clone());
                         if echo_only {
                             let mail = match scopes.entry(cwd).or_default().register(&session_id) {
@@ -234,6 +306,7 @@ pub fn serve_with_workspace<R: BufRead, W: Write + Send + 'static>(
                             };
                             agent = agent.with_mailbox(mail);
                         }
+                        agent.restore(&turns);
                         let slot = Arc::new(SessionSlot {
                             agent: Arc::new(Mutex::new(if echo_only {
                                 agent.echo_only()
@@ -246,7 +319,11 @@ pub fn serve_with_workspace<R: BufRead, W: Write + Send + 'static>(
                             .lock()
                             .expect("sessions mutex poisoned")
                             .insert(session_id.clone(), slot);
-                        writer.send_result(id, json!({ "sessionId": session_id }));
+                        if loading {
+                            replay(id)
+                        } else {
+                            writer.send_result(id, json!({ "sessionId": session_id }));
+                        }
                     }
                     Err(err) => {
                         writer.send_error(id, -32602, format!("invalid session/new params: {err}"));
@@ -321,6 +398,13 @@ pub fn serve_with_workspace<R: BufRead, W: Write + Send + 'static>(
                     if active.is_some() {
                         writer.send_error(id, -32000, "session already has an active prompt turn");
                         continue;
+                    }
+                    if let Some(history) = &writer.history {
+                        let result=history.lock().unwrap().start(&json!({"method":"session/prompt","id":id,"params":{"sessionId":session_id,"prompt":params.prompt}}));
+                        if let Err(e) = result {
+                            writer.send_error(id, -32603, e.to_string());
+                            continue;
+                        }
                     }
                     *active = Some(cancelled.clone());
                 }
