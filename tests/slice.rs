@@ -581,3 +581,56 @@ fn echo_create_is_exclusive_and_confined() {
         "original"
     );
 }
+
+#[test]
+fn long_threads_keep_latest_request_and_include_opened_text_once() {
+    use kodama::agent::{AgentSession, StopReason};
+    let dir = TempDir::new("long-thread");
+    fs::write(
+        dir.0.join("chunk"),
+        format!("unique-marker{}", "界".repeat(9500)),
+    )
+    .unwrap();
+    let mut replies = vec!["```echo\nopen 'chunk'\n```"; 6];
+    replies.push("```echo\nfinish 'ok'\n```");
+    replies
+        .push("```echo\nopen 'chunk'\nopen 'chunk'\nopen 'chunk'\nopen 'chunk'\nopen 'chunk'\n```");
+    replies.push("```echo\nfinish 'still here'\n```");
+    let client = MockClient::new(replies);
+    let mut session = AgentSession::new(dir.0.clone(), client.clone()).echo_only();
+    for question in ["first task", "next task"] {
+        assert_eq!(
+            session
+                .run_turn(question, Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+                .unwrap(),
+            StopReason::EndTurn
+        );
+    }
+    let history = client.seen_messages.lock().unwrap();
+    assert_eq!(
+        history[1]
+            .last()
+            .unwrap()
+            .content
+            .matches("unique-marker")
+            .count(),
+        1
+    );
+    for msgs in history.iter() {
+        assert_eq!(msgs[0].role, "system");
+        assert!(
+            msgs.iter()
+                .map(|m| m.content.len() + m.role.len() + 128)
+                .sum::<usize>()
+                <= 120 * 1024
+        );
+    }
+    let last = history.last().unwrap();
+    assert!(last.iter().any(|m| m.content == "next task"));
+    assert!(
+        last.last()
+            .unwrap()
+            .content
+            .contains("Large tool result shortened")
+    );
+}

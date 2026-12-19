@@ -48,6 +48,7 @@ pub struct AgentSession {
     workspace_root: PathBuf,
     client: Arc<dyn ChatClient>,
     messages: Vec<ChatMessage>,
+    turn_starts: Vec<usize>,
     call_counter: Arc<AtomicU64>,
     max_rounds: usize,
 }
@@ -61,6 +62,7 @@ impl AgentSession {
             strict: false,
             client,
             messages: vec![ChatMessage::system(sys)],
+            turn_starts: Vec::new(),
             call_counter: Arc::new(AtomicU64::new(0)),
             max_rounds: DEFAULT_MAX_ROUNDS,
         }
@@ -86,6 +88,57 @@ impl AgentSession {
         &self.messages
     }
 
+    // Retain user turns preferentially over old file dumps. Stream files stay intact.
+    fn compact(&mut self) {
+        // Leave 8 KiB for the host system prompt override and framing.
+        const LIMIT: usize = 120 * 1024;
+        let size = |m: &ChatMessage| m.content.len() + m.role.len() + 128;
+        let mut bytes = self.messages.iter().map(size).sum::<usize>();
+        if bytes <= LIMIT {
+            return;
+        }
+        let last = self.messages.len() - 1;
+        for i in 1..last {
+            let m = &mut self.messages[i];
+            if m.role != "user"
+                || self.turn_starts.binary_search(&i).is_ok()
+                || m.content.len() < 1024
+            {
+                continue;
+            }
+            let old = m.content.len();
+            m.content.truncate(m.content.floor_char_boundary(240));
+            m.content
+                .push_str("\n[Older tool output shortened. Reopen if needed.]");
+            bytes -= old - m.content.len();
+            if bytes <= LIMIT {
+                return;
+            }
+        }
+        // Remove whole old turns, then oldest action/result pairs within this turn.
+        while bytes > LIMIT && self.turn_starts.len() > 1 {
+            let end = self.turn_starts[1];
+            bytes -= self.messages.drain(1..end).map(|m| size(&m)).sum::<usize>();
+            self.turn_starts.remove(0);
+            for start in &mut self.turn_starts {
+                *start -= end - 1;
+            }
+        }
+        while bytes > LIMIT && self.messages.len() > 4 {
+            bytes -= self.messages.drain(2..4).map(|m| size(&m)).sum::<usize>();
+        }
+        if bytes > LIMIT && self.messages.len() == 4 {
+            let recent = &mut self.messages[3].content;
+            let keep = recent.len().saturating_sub(bytes - LIMIT + 100);
+            let tail = recent.ceil_char_boundary(recent.len() - keep / 4);
+            let head = recent.floor_char_boundary(keep / 2);
+            recent.replace_range(
+                head..tail,
+                "\n[Large tool result shortened. Request smaller line ranges.]\n",
+            );
+        }
+    }
+
     /// Runs one user prompt through the prompt -> model -> Echo -> feedback loop.
     pub fn run_turn(
         &mut self,
@@ -94,6 +147,7 @@ impl AgentSession {
         sink: LoopSink,
     ) -> Result<StopReason, String> {
         self.workspace.lock().unwrap().done = false;
+        self.turn_starts.push(self.messages.len());
         self.messages.push(ChatMessage::user(user_prompt));
 
         for round in 0..self.max_rounds {
@@ -106,6 +160,9 @@ impl AgentSession {
                 sink(LoopEvent::TextChunk("\n\n".to_string()));
             }
 
+            if self.strict {
+                self.compact();
+            }
             let stream_sink = sink.clone();
             let strict = self.strict;
             let mut on_chat_event = move |ev: ChatEvent| match ev {
@@ -167,14 +224,23 @@ impl AgentSession {
                     return Ok(StopReason::Cancelled);
                 }
                 let output = sink.clone();
-                let outcome = execute(
+                let mut outcome = execute(
                     block,
                     &echo_cfg,
                     Some(self.workspace.clone()),
                     Arc::new(move |text| output(LoopEvent::TextChunk(text))),
                 );
                 let mut state = self.workspace.lock().unwrap();
-                feedback.push_str(&std::mem::take(&mut state.injected));
+                let injected = std::mem::take(&mut state.injected);
+                // open returns the selected text to Koto and also injects a labeled copy.
+                if outcome
+                    .return_value
+                    .as_ref()
+                    .is_some_and(|v| !v.is_empty() && injected.contains(v))
+                {
+                    outcome.return_value = None;
+                }
+                feedback.push_str(&injected);
                 if outcome.cancelled || cancelled.load(Ordering::SeqCst) {
                     return Ok(StopReason::Cancelled);
                 }
