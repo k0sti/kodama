@@ -15,6 +15,44 @@ fn now() -> u128 {
         .as_millis()
 }
 
+const DATE_FORMAT: &str = "%Y-%m-%dT%H-%M-%S%.3fZ";
+
+fn filename(time: u128, id: u32) -> String {
+    let date = chrono::DateTime::from_timestamp_millis(time as i64).expect("system clock in range");
+    format!("{}-{id:06x}.md", date.format(DATE_FORMAT))
+}
+
+/// Sort new filenames together with old millisecond filenames and zed-* directories.
+pub fn stream_start(name: &str) -> Option<u64> {
+    if let Some((date, _)) = name.split_once("Z-") {
+        let t = chrono::NaiveDateTime::parse_from_str(&format!("{date}Z"), DATE_FORMAT).ok()?;
+        return t.and_utc().timestamp_millis().try_into().ok();
+    }
+    let raw = name
+        .strip_prefix("zed-")
+        .unwrap_or(name)
+        .split('-')
+        .next()?;
+    if raw.len() != 13 {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+#[test]
+fn log_names_sort_with_previous_formats() {
+    let t = 1797707526828;
+    let name = filename(t, 0x3df954);
+    assert_eq!(name, "2026-12-19T19-12-06.828Z-3df954.md");
+    for n in [
+        name.as_str(),
+        "1797707526828-3df954.md",
+        "zed-1797707526828-1234-0",
+    ] {
+        assert_eq!(stream_start(n), Some(t as u64));
+    }
+}
+
 struct Stream {
     path: PathBuf,
     active: Option<Value>,
@@ -61,7 +99,7 @@ impl Streams {
         let time = now();
         for n in 0..100 {
             let short_id = std::process::id().wrapping_add(n);
-            let path = self.root.join(format!("{time}-{short_id:06x}.md"));
+            let path = self.root.join(filename(time, short_id));
             let mut opts = OpenOptions::new();
             #[cfg(unix)]
             {

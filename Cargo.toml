@@ -8,6 +8,7 @@ repository = "https://github.com/k0sti/kodama"
 readme = "README.md"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 koto = { version = "0.16", default-features = false, features = ["rc"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
