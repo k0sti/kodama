@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod agent;
 pub mod budget;
+pub mod context;
 pub mod echo;
 pub mod prompt;
 /// Records visible ACP turns in a per-agent Markdown log.

@@ -1,3 +1,5 @@
+use crate::context::{Node, View};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -191,8 +193,20 @@ pub struct EchoConfig {
     pub on_tool: ToolSink,
 }
 
+#[derive(Default)]
+pub(crate) struct Workspace {
+    pub limited: bool,
+    pub view: View,
+    versions: HashMap<PathBuf, String>,
+    pub injected: String,
+    pub done: bool,
+}
+pub(crate) type Output = Arc<dyn Fn(String) + Send + Sync>;
+
 #[derive(Clone)]
 struct BuiltinEnv {
+    workspace: Option<Arc<Mutex<Workspace>>>,
+    output: Output,
     root: PathBuf,
     client: Arc<dyn ChatClient>,
     cancelled: Arc<AtomicBool>,
@@ -209,6 +223,13 @@ impl BuiltinEnv {
     }
 
     fn check_cancelled(&self) -> koto::runtime::Result<()> {
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|s| s.lock().unwrap().done)
+        {
+            return Err("finish must be the last action".into());
+        }
         if self.cancelled.load(Ordering::SeqCst) {
             Err("cancelled".into())
         } else {
@@ -218,6 +239,15 @@ impl BuiltinEnv {
 }
 
 pub fn run_echo_block(script: &str, cfg: &EchoConfig) -> EchoOutcome {
+    execute(script, cfg, None, Arc::new(|_| {}))
+}
+
+pub(crate) fn execute(
+    script: &str,
+    cfg: &EchoConfig,
+    workspace: Option<Arc<Mutex<Workspace>>>,
+    output: Output,
+) -> EchoOutcome {
     if cfg.cancelled.load(Ordering::SeqCst) {
         return EchoOutcome {
             stdout: String::new(),
@@ -270,6 +300,8 @@ pub fn run_echo_block(script: &str, cfg: &EchoConfig) -> EchoOutcome {
 
     let env = BuiltinEnv {
         root: canon_root,
+        workspace,
+        output,
         client: cfg.client.clone(),
         cancelled: cfg.cancelled.clone(),
         call_counter: cfg.call_counter.clone(),
@@ -277,7 +309,17 @@ pub fn run_echo_block(script: &str, cfg: &EchoConfig) -> EchoOutcome {
         on_tool: cfg.on_tool.clone(),
     };
 
+    let limited = env
+        .workspace
+        .as_ref()
+        .is_some_and(|s| s.lock().unwrap().limited);
     register_builtins(koto.prelude(), env);
+    if limited {
+        let prelude = koto.prelude();
+        let mut builtins = prelude.data_mut();
+        builtins.shift_remove("run");
+        builtins.shift_remove("ask");
+    }
 
     let run_res = koto.compile_and_run(script);
 
@@ -327,6 +369,66 @@ pub fn run_echo_block(script: &str, cfg: &EchoConfig) -> EchoOutcome {
 }
 
 fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
+    if let Some(workspace) = &env.workspace {
+        for action in ["open", "pin", "close", "say", "finish"] {
+            let env = env.clone();
+            let workspace = workspace.clone();
+            prelude.add_fn(action, move |ctx| {
+                env.check_cancelled()?;
+                let [KValue::Str(arg)] = ctx.args() else {
+                    return Err(format!("{action} expects one string").into());
+                };
+                let arg = arg.as_str();
+                match action {
+                    "say" | "finish" => {
+                        if action == "finish" {
+                            workspace.lock().unwrap().done = true;
+                        }
+                        (env.output)(arg.into());
+                        Ok(KValue::Null)
+                    }
+                    "close" => {
+                        workspace.lock().unwrap().view.close(arg);
+                        Ok(KValue::Null)
+                    }
+                    _ => {
+                        let id = env.next_call_id();
+                        (env.on_tool)(ToolEvent::Start {
+                            id: id.clone(),
+                            name: action.into(),
+                            kind: ToolKind::Read,
+                            title: format!("{action} {arg}"),
+                            path: Some(arg.into()),
+                            raw_input: json!({"path":arg}),
+                        });
+                        let selection = Node::new(arg).load(&env.root);
+                        let note = match &selection {
+                            Ok(item) => format!("opened {} bytes", item.text.len()),
+                            Err(e) => e.clone(),
+                        };
+                        (env.on_tool)(ToolEvent::Finish {
+                            id,
+                            ok: selection.is_ok(),
+                            output: note,
+                            diff: None,
+                        });
+                        let selection = selection.map_err(koto::runtime::Error::from)?;
+                        let mut state = workspace.lock().unwrap();
+                        state.view.select(arg, action == "pin");
+                        let text = truncate_utf8(&selection.render(arg, action), MAX_READ_BYTES);
+                        state.injected.push_str(&text);
+                        if let Some((path, source)) = selection.snapshot {
+                            state.versions.insert(path, source);
+                        }
+                        Ok(KValue::Str(
+                            truncate_utf8(&selection.text, MAX_READ_BYTES).into(),
+                        ))
+                    }
+                }
+            });
+        }
+    }
+
     // read(path) or read(path, start_line, end_line)
     {
         let env = env.clone();
@@ -358,7 +460,7 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
                 raw_input: json!({ "path": path_str, "range": range }),
             });
 
-            match builtin_read(&env.root, &path_str, range) {
+            match builtin_read(&env, &path_str, range) {
                 Ok(content) => {
                     let preview = format!("read {} bytes", content.len());
                     (env.on_tool)(ToolEvent::Finish {
@@ -410,7 +512,7 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
                 raw_input: json!({ "path": path_str, "old_text": old_text, "new_text": new_text }),
             });
 
-            match builtin_edit(&env.root, &path_str, &old_text, &new_text) {
+            match builtin_edit(&env, &path_str, &old_text, &new_text) {
                 Ok((summary, diff)) => {
                     (env.on_tool)(ToolEvent::Finish {
                         id,
@@ -618,7 +720,10 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
     }
 }
 
-fn resolve_existing_in_root(canon_root: &Path, requested: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_existing_in_root(
+    canon_root: &Path,
+    requested: &str,
+) -> Result<PathBuf, String> {
     if requested.trim().is_empty() {
         return Err("path must not be empty".to_string());
     }
@@ -643,11 +748,11 @@ fn resolve_existing_in_root(canon_root: &Path, requested: &str) -> Result<PathBu
 }
 
 fn builtin_read(
-    canon_root: &Path,
+    env: &BuiltinEnv,
     path_str: &str,
     range: Option<(usize, usize)>,
 ) -> Result<String, String> {
-    let target = resolve_existing_in_root(canon_root, path_str)?;
+    let target = resolve_existing_in_root(&env.root, path_str)?;
     let meta = fs::metadata(&target).map_err(|e| format!("stat failed for {path_str}: {e}"))?;
     if meta.is_dir() {
         let mut entries = Vec::new();
@@ -670,6 +775,13 @@ fn builtin_read(
     let content =
         fs::read_to_string(&target).map_err(|e| format!("failed to read {path_str}: {e}"))?;
 
+    if let Some(state) = &env.workspace {
+        state
+            .lock()
+            .unwrap()
+            .versions
+            .insert(target, content.clone());
+    }
     let selected = if let Some((start, end)) = range {
         let lines: Vec<&str> = content.lines().collect();
         let start_idx = start.saturating_sub(1).min(lines.len());
@@ -683,7 +795,7 @@ fn builtin_read(
 }
 
 fn builtin_edit(
-    canon_root: &Path,
+    env: &BuiltinEnv,
     path_str: &str,
     old_text: &str,
     new_text: &str,
@@ -691,10 +803,22 @@ fn builtin_edit(
     if old_text.is_empty() {
         return Err("edit failed: old_text must not be empty".to_string());
     }
-    let target = resolve_existing_in_root(canon_root, path_str)?;
+    let target = resolve_existing_in_root(&env.root, path_str)?;
+    let lock = fs::File::open(&target).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| format!("file busy: {e}"))?;
     let original =
         fs::read_to_string(&target).map_err(|e| format!("failed to read {path_str}: {e}"))?;
 
+    if let Some(state) = &env.workspace {
+        let state = state.lock().unwrap();
+        let seen = state
+            .versions
+            .get(&target)
+            .ok_or("open or read the file before editing")?;
+        if seen != &original {
+            return Err(format!("stale file {path_str}, reopen it before editing"));
+        }
+    }
     let matches = original.matches(old_text).count();
     if matches == 0 {
         return Err(format!("edit failed: old_text not found in {path_str}"));
@@ -706,7 +830,15 @@ fn builtin_edit(
     }
 
     let updated = original.replacen(old_text, new_text, 1);
-    fs::write(&target, &updated).map_err(|e| format!("failed to write {path_str}: {e}"))?;
+    publish(&target, &original, &updated)
+        .map_err(|e| format!("failed to write {path_str}: {e}"))?;
+    if let Some(state) = &env.workspace {
+        state
+            .lock()
+            .unwrap()
+            .versions
+            .insert(target.clone(), updated.clone());
+    }
 
     let old_lines = old_text.lines().count();
     let new_lines = new_text.lines().count();
@@ -717,6 +849,32 @@ fn builtin_edit(
         new_text: updated,
     };
     Ok((summary, diff))
+}
+
+// Cooperating writers lock the file. Recheck before atomic publication to
+// catch changes by editors that don't take the advisory lock.
+fn publish(path: &Path, expected: &str, content: &str) -> std::io::Result<()> {
+    use std::io::{Error, Write};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_file_name(format!(
+        ".kodama-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::create_new(&temp)?;
+    let result = (|| {
+        file.set_permissions(fs::metadata(path)?.permissions())?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        if fs::read_to_string(path)? != expected {
+            return Err(Error::other("stale file"));
+        }
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 struct RunResult {

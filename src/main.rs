@@ -20,6 +20,30 @@ fn main() -> ExitCode {
             print_usage();
             ExitCode::SUCCESS
         }
+        Some("render") => {
+            if let [root_flag, root, view_flag, view] = &args[1..]
+                && root_flag == "--root"
+                && view_flag == "--view"
+            {
+                match std::fs::read_to_string(view)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| kodama::context::View::parse(&s))
+                    .and_then(|v| v.render(std::path::Path::new(root)))
+                {
+                    Ok(text) => {
+                        print!("{text}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                eprintln!("usage: kodama render --root DIR --view FILE");
+                ExitCode::FAILURE
+            }
+        }
         Some("acp" | "--acp") => match run_acp(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -40,7 +64,8 @@ fn print_usage() {
          \n\
          Usage:\n\
            kodama --version\n\
-           kodama acp [--model <id>] [--key-file <path>] [--base-url <url>] [--max-usd <amount>]\n\
+           kodama render --root DIR --view FILE\n\
+           kodama acp [--echo-only] [--model <id>] [--key-file <path>] [--base-url <url>] [--max-usd <amount>]\n\
          \n\
          Notes:\n\
            Default model: {DEFAULT_MODEL}\n\
@@ -54,11 +79,13 @@ fn run_acp(args: &[String]) -> Result<(), String> {
     let mut base_url =
         std::env::var("KODAMA_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
     let mut key_file: Option<PathBuf> = None;
+    let mut echo_only = false;
     let mut max_usd = HARD_SPEND_CAP_USD;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--echo-only" => echo_only = true,
             "--model" => {
                 i += 1;
                 model = args
@@ -118,5 +145,6 @@ fn run_acp(args: &[String]) -> Result<(), String> {
 
     let stdin = BufReader::new(io::stdin());
     let stdout = io::stdout();
-    acp::serve(stdin, stdout, client).map_err(|e| format!("ACP I/O error: {e}"))
+    acp::serve_with_output(stdin, stdout, client, echo_only)
+        .map_err(|e| format!("ACP I/O error: {e}"))
 }

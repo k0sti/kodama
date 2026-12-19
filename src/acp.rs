@@ -113,6 +113,29 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
     writer: W,
     client: Arc<dyn ChatClient>,
 ) -> std::io::Result<()> {
+    serve_with_output(reader, writer, client, false)
+}
+
+/// In Echo-only mode only explicit say/finish output reaches the conversation.
+/// The launcher must still isolate the workspace and enforce the provider cap.
+pub fn serve_with_output<R: BufRead, W: Write + Send + 'static>(
+    reader: R,
+    writer: W,
+    client: Arc<dyn ChatClient>,
+    echo_only: bool,
+) -> std::io::Result<()> {
+    serve_with_workspace(reader, writer, client, echo_only, |path, _| Ok(path))
+}
+
+/// A host can provide a fresh workspace for every new session. Never use a
+/// client-provided path to grant access beyond the launcher's sandbox.
+pub fn serve_with_workspace<R: BufRead, W: Write + Send + 'static>(
+    reader: R,
+    writer: W,
+    client: Arc<dyn ChatClient>,
+    echo_only: bool,
+    workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
+) -> std::io::Result<()> {
     let writer = JsonRpcWriter::new(writer);
     let sessions: Arc<Mutex<HashMap<String, Arc<SessionSlot>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -182,7 +205,14 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
                 let Some(id) = req.id else { continue };
                 match serde_json::from_value::<NewSessionParams>(req.params) {
                     Ok(params) => {
-                        let cwd = PathBuf::from(&params.cwd);
+                        let num = next_session_id.fetch_add(1, Ordering::SeqCst);
+                        let cwd = match workspace(PathBuf::from(&params.cwd), num) {
+                            Ok(dir) => dir,
+                            Err(e) => {
+                                writer.send_error(id, -32603, e.to_string());
+                                continue;
+                            }
+                        };
                         if !cwd.is_dir() {
                             writer.send_error(
                                 id,
@@ -191,10 +221,14 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(
                             );
                             continue;
                         }
-                        let num = next_session_id.fetch_add(1, Ordering::SeqCst);
                         let session_id = format!("kodama-session-{num}");
+                        let agent = AgentSession::new(cwd, client.clone());
                         let slot = Arc::new(SessionSlot {
-                            agent: Arc::new(Mutex::new(AgentSession::new(cwd, client.clone()))),
+                            agent: Arc::new(Mutex::new(if echo_only {
+                                agent.echo_only()
+                            } else {
+                                agent
+                            })),
                             active_cancel: Arc::new(Mutex::new(None)),
                         });
                         sessions

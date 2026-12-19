@@ -1,9 +1,9 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::budget::BudgetSnapshot;
-use crate::echo::{EchoConfig, ToolEvent, ToolSink, extract_echo_blocks, run_echo_block};
+use crate::echo::{EchoConfig, ToolEvent, ToolSink, Workspace, execute, extract_echo_blocks};
 use crate::prompt::system_prompt;
 use crate::together::{ChatClient, ChatError, ChatEvent, ChatMessage};
 
@@ -43,6 +43,8 @@ pub enum LoopEvent {
 pub type LoopSink = Arc<dyn Fn(LoopEvent) + Send + Sync>;
 
 pub struct AgentSession {
+    workspace: Arc<Mutex<Workspace>>,
+    strict: bool,
     workspace_root: PathBuf,
     client: Arc<dyn ChatClient>,
     messages: Vec<ChatMessage>,
@@ -55,11 +57,24 @@ impl AgentSession {
         let sys = system_prompt(&workspace_root);
         Self {
             workspace_root,
+            workspace: Default::default(),
+            strict: false,
             client,
             messages: vec![ChatMessage::system(sys)],
             call_counter: Arc::new(AtomicU64::new(0)),
             max_rounds: DEFAULT_MAX_ROUNDS,
         }
+    }
+
+    pub fn echo_only(mut self) -> Self {
+        self.strict = true;
+        self.workspace.lock().unwrap().limited = true;
+        self.messages[0] = ChatMessage::system(crate::prompt::echo_only_prompt());
+        self
+    }
+
+    pub fn view(&self) -> crate::context::View {
+        self.workspace.lock().unwrap().view.clone()
     }
 
     pub fn with_max_rounds(mut self, max_rounds: usize) -> Self {
@@ -78,6 +93,7 @@ impl AgentSession {
         cancelled: Arc<AtomicBool>,
         sink: LoopSink,
     ) -> Result<StopReason, String> {
+        self.workspace.lock().unwrap().done = false;
         self.messages.push(ChatMessage::user(user_prompt));
 
         for round in 0..self.max_rounds {
@@ -85,13 +101,15 @@ impl AgentSession {
                 return Ok(StopReason::Cancelled);
             }
 
-            if round > 0 {
+            if round > 0 && !self.strict {
                 // Separate streamed assistant text across Echo rounds cleanly.
                 sink(LoopEvent::TextChunk("\n\n".to_string()));
             }
 
             let stream_sink = sink.clone();
+            let strict = self.strict;
             let mut on_chat_event = move |ev: ChatEvent| match ev {
+                _ if strict => {}
                 ChatEvent::TextDelta(chunk) => stream_sink(LoopEvent::TextChunk(chunk)),
                 ChatEvent::ThoughtDelta(chunk) => stream_sink(LoopEvent::ThoughtChunk(chunk)),
             };
@@ -120,6 +138,12 @@ impl AgentSession {
                 .push(ChatMessage::assistant(assistant_text.clone()));
 
             let blocks = extract_echo_blocks(&assistant_text);
+            if blocks.is_empty() && self.strict {
+                self.messages.push(ChatMessage::user(
+                    "Return a fenced echo block. Use finish with the answer to end this turn.",
+                ));
+                continue;
+            }
             if blocks.is_empty() {
                 return Ok(StopReason::EndTurn);
             }
@@ -142,10 +166,22 @@ impl AgentSession {
                 if cancelled.load(Ordering::SeqCst) {
                     return Ok(StopReason::Cancelled);
                 }
-                let outcome = run_echo_block(block, &echo_cfg);
+                let output = sink.clone();
+                let outcome = execute(
+                    block,
+                    &echo_cfg,
+                    Some(self.workspace.clone()),
+                    Arc::new(move |text| output(LoopEvent::TextChunk(text))),
+                );
+                let mut state = self.workspace.lock().unwrap();
+                feedback.push_str(&std::mem::take(&mut state.injected));
                 if outcome.cancelled || cancelled.load(Ordering::SeqCst) {
                     return Ok(StopReason::Cancelled);
                 }
+                if state.done {
+                    return Ok(StopReason::EndTurn);
+                }
+                drop(state);
                 if blocks.len() > 1 {
                     feedback.push_str(&format!("[Echo block {} result]\n", idx + 1));
                 } else {

@@ -187,6 +187,7 @@ impl TogetherClient {
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_recv_response(Some(Duration::from_secs(120)))
             .timeout_recv_body(Some(Duration::from_secs(300)))
+            .max_redirects(0)
             .http_status_as_error(false)
             .build();
         Self {
@@ -317,7 +318,7 @@ impl ChatClient for TogetherClient {
             .unwrap_or("")
             .to_lowercase();
 
-        if status >= 400 {
+        if status >= 300 {
             let err_body = response
                 .into_body()
                 .read_to_string()
@@ -332,6 +333,7 @@ impl ChatClient for TogetherClient {
 
         if content_type.contains("text/event-stream") {
             let reader = BufReader::new(response.into_body().into_reader());
+            let mut completed = false;
             for line_res in reader.lines() {
                 if cancelled.load(Ordering::SeqCst) {
                     if usage.total_tokens() > 0 {
@@ -349,6 +351,7 @@ impl ChatClient for TogetherClient {
                 };
                 let data = data.trim();
                 if data == "[DONE]" {
+                    completed = true;
                     break;
                 }
                 let chunk: StreamChunk = serde_json::from_str(data)
@@ -372,6 +375,9 @@ impl ChatClient for TogetherClient {
                         on_event(ChatEvent::TextDelta(content));
                     }
                 }
+            }
+            if !completed {
+                return Err(ChatError::Protocol("Incomplete provider response".into()));
             }
         } else {
             let raw = response

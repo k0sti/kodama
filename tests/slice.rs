@@ -483,3 +483,82 @@ fn acp_session_cancel_aborts_inflight_prompt() {
     let prompt_resp = msgs.iter().find(|m| m["id"] == 3).expect("prompt response");
     assert_eq!(prompt_resp["result"]["stopReason"], "cancelled");
 }
+
+#[test]
+fn echo_context_persists_across_turns_and_stale_edits_fail() {
+    use kodama::agent::{AgentSession, LoopEvent, StopReason};
+    let dir = TempDir::new("context");
+    let file = dir.0.join("Guide.md");
+    fs::write(&file, "# Plan\ndraft\n# Other\nold").unwrap();
+    let client = MockClient::new(vec![
+        "```echo\nopen 'Guide.md#Plan'\nsay 'Reading'\n```",
+        "```echo\nfinish 'Ready'\n```",
+        "```echo\nedit 'Guide.md', 'draft', 'ready'\n```",
+        "```echo\nfinish 'Conflict'\n```",
+        "```echo\nopen 'Guide.md#Plan'\nedit 'Guide.md', 'draft', 'ready'\nclose 'Guide.md#Plan'\nfinish 'Updated'\n```",
+    ]);
+    let mut session = AgentSession::new(dir.0.clone(), client).echo_only();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let mut run = |prompt| {
+        let out = output.clone();
+        let result = session
+            .run_turn(
+                prompt,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(move |ev| {
+                    if let LoopEvent::TextChunk(text) = ev {
+                        out.lock().unwrap().push(text)
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(result, StopReason::EndTurn);
+        session
+            .messages()
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let history = run("inspect");
+    assert!(history.contains("# Plan\ndraft") && !history.contains("# Other"));
+    fs::write(&file, "# Plan\ndraft\n# Other\nconcurrent").unwrap();
+    assert!(run("edit").contains("stale"));
+    assert!(fs::read_to_string(&file).unwrap().contains("draft"));
+    run("retry");
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        "# Plan\nready\n# Other\nconcurrent"
+    );
+    assert!(session.view().open.is_empty());
+    assert_eq!(
+        *output.lock().unwrap(),
+        ["Reading", "Ready", "Conflict", "Updated"]
+    );
+}
+
+#[test]
+fn echo_only_rejects_unseen_edits_and_disables_shell_and_helper_calls() {
+    use kodama::agent::{AgentSession, StopReason};
+    let dir = TempDir::new("safe-actions");
+    fs::write(dir.0.join("sample"), "initial").unwrap();
+    let client = MockClient::new(vec![
+        "```echo\nedit 'sample', 'initial', 'changed'\n```",
+        "```echo\nrun 'touch forbidden'\n```",
+        "```echo\nask 'nested'\n```",
+        "```echo\nfinish 'done'\n```",
+    ]);
+    let mut session = AgentSession::new(dir.0.clone(), client).echo_only();
+    let result = session
+        .run_turn("test", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+        .unwrap();
+    assert_eq!(result, StopReason::EndTurn);
+    assert_eq!(fs::read_to_string(dir.0.join("sample")).unwrap(), "initial");
+    assert!(!dir.0.join("forbidden").exists());
+    let errors = session
+        .messages()
+        .iter()
+        .filter(|m| m.role == "user" && m.content.contains("error:"))
+        .count();
+    assert_eq!(errors, 3);
+}

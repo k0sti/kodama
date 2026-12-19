@@ -2,9 +2,9 @@
 
 A context-graph LLM agent harness: context as a view onto a shared file tree.
 
-**Status: early prototype, design phase.** This repository contains the M0
-project scaffold. The binary prints its version; the engine described below
-is planned. See [ROADMAP.md](ROADMAP.md) for milestones and done-when criteria.
+**Early prototype.** Kodama can render a workspace view, run Echo actions
+over ACP and check edits against the file version seen by the session.
+See [ROADMAP.md](ROADMAP.md) for the remaining milestones.
 
 An agent opens and closes nodes in a tree of files. The harness renders its
 view into model context. Unused nodes gradually fade; a cost rule decides when
@@ -32,20 +32,40 @@ flowchart LR
 | Tools as nodes | Discover tool schemas in the tree; results become scratch nodes and messages enter the inbox. |
 | One agent loop | Model, budget, fading policy and role configure the same loop. |
 
+## Render a view
+
+Save a YAML or JSON selection in `view.yaml` and run
+`kodama render --root . --view view.yaml`.
+
+```yaml
+pinned:
+  - README.md#Build
+open:
+  - path: src
+    depth: 2
+    filter: .rs
+  - path: src/agent.rs#fn run_turn
+  - path: src/lib.rs#L1-5
+```
+
+Pinned entries render first, followed by open nodes in selection order.
+Directory entries are sorted. An optional `.summary` in each folder maps
+a filename or directory name with trailing slash to a description separated
+by whitespace. Filters match literal substrings in rendered lines. The
+token count estimates one token per four characters. Markdown anchors
+select ATX headings and their descendants. Rust function anchors use
+`syn` and require a unique function or method name.
+
 ## Engine and host
 
-Kodama is a standalone engine over a folder tree. It will own views, rendering,
-the agent loop, fading, file operations, parsers and an MCP client.
-
-[Kide](https://github.com/k0sti/kide) is optional sync infrastructure for shared
-files, history, change feeds and conflicts. A local directory should work without
-it; any future Kide dependency belongs behind an optional feature.
-
-Kota is one host: it can supply mounted folders and access rights, agent
-lifecycle, provider configuration, messages and a context-tree UI. Kodama does
-not depend on Kota. Host integration, provider adapters and MCP are future work.
-Detailed design remains outside this repository; public implementation progress
-belongs in the roadmap and issues.
+Kodama works over local folders. A host can supply a private workspace per
+ACP session with `acp::serve_with_workspace`. To persist a conversation,
+keep `stream::Streams` outside the agent sandbox. Pass it an agent directory,
+call `start` before forwarding each text prompt and `receive` for replies
+and updates. Each session gets a distinct `<id>/stream.md` containing user
+messages, visible assistant text, short file action receipts and completion
+markers. This saves an inspectable transcript. Loading a past session and
+rebuilding model context from that transcript remain future work.
 
 ## Build
 
@@ -69,14 +89,27 @@ Kodama speaks [ACP v1](https://agentclientprotocol.com) over stdio so editors
 such as Zed can drive it directly:
 
 ```sh
-cargo run --locked -- acp
+cargo run --locked -- acp --echo-only
 ```
 
-By default, Kodama calls Together AI's `deepseek-ai/DeepSeek-V4.1-Flash` model,
-reads the API key from `$KODAMA_TOGETHER_KEY_FILE`,
+In Echo-only mode each model round emits fenced Echo code. `open` and
+`pin` append the selected content to model feedback. `close` removes the
+selection while preserving earlier messages. `say` streams a visible update
+and `finish` sends the final text. Read or open a file before calling
+`edit`. A stale version or a non-unique match fails. Writes use advisory
+locking, a final content check and a same-directory rename. External writers
+that ignore locks can still race the final check.
+
+Use an isolated, disposable workspace. Echo-only mode disables shell and
+helper calls. The original `acp` mode allows shell commands. Neither CLI mode
+provides OS isolation on its own. A host should isolate credentials, restrict
+network access and enforce a spending limit before dispatching requests.
+
+The default provider is Together AI's `deepseek-ai/DeepSeek-V4.1-Flash`.
+The CLI reads the API key from `$KODAMA_TOGETHER_KEY_FILE`,
 `$XDG_CONFIG_HOME/kodama/secrets/together-api-key`, or
-`~/.config/kodama/secrets/together-api-key`, and enforces a hard `$1.00` total
-spend cap in code.
+`~/.config/kodama/secrets/together-api-key`. The prototype CLI checks the
+running spend before each request and accounts for usage afterwards.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the short development loop and DCO
 sign-off requirements.
