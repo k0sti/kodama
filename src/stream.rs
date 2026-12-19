@@ -171,7 +171,9 @@ impl Streams {
                     if matches!(
                         u["name"].as_str(),
                         Some(
-                            "edit"
+                            "send"
+                                | "reply"
+                                | "edit"
                                 | "create"
                                 | "append"
                                 | "insert_before"

@@ -84,6 +84,10 @@ impl AgentSession {
         self
     }
 
+    pub fn with_mailbox(self, mail: crate::mailbox::Mailbox) -> Self {
+        self.workspace.lock().unwrap().mail = Some(mail);
+        self
+    }
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
     }
@@ -91,7 +95,7 @@ impl AgentSession {
     // Retain user turns preferentially over old file dumps. Stream files stay intact.
     fn compact(&mut self) {
         // Leave 8 KiB for the host system prompt override and framing.
-        const LIMIT: usize = 120 * 1024;
+        const LIMIT: usize = 104 * 1024;
         let size = |m: &ChatMessage| m.content.len() + m.role.len() + 128;
         let mut bytes = self.messages.iter().map(size).sum::<usize>();
         if bytes <= LIMIT {
@@ -172,10 +176,23 @@ impl AgentSession {
                 ChatEvent::ThoughtDelta(chunk) => stream_sink(LoopEvent::ThoughtChunk(chunk)),
             };
 
-            let response = match self
+            let preview = {
+                let s = self.workspace.lock().unwrap();
+                if s.relay {
+                    None
+                } else {
+                    s.mail.as_ref().and_then(|m| m.preview())
+                }
+            };
+            let count = self.messages.len();
+            if let Some(text) = preview {
+                self.messages.push(ChatMessage::user(text));
+            }
+            let result = self
                 .client
-                .chat(&self.messages, &cancelled, &mut on_chat_event)
-            {
+                .chat(&self.messages, &cancelled, &mut on_chat_event);
+            self.messages.truncate(count);
+            let response = match result {
                 Ok(resp) => resp,
                 Err(ChatError::Cancelled) => return Ok(StopReason::Cancelled),
                 Err(ChatError::Budget(err)) => {

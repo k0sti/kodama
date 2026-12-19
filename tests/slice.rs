@@ -726,3 +726,41 @@ fn incomplete_scripts_do_not_loop_or_execute() {
     assert_eq!(mock.seen_messages.lock().unwrap().len(), 2);
     assert!(!dir.0.join("x").exists());
 }
+
+#[test]
+fn echo_peer_delivery_and_correlated_reply() {
+    use kodama::{agent::AgentSession, mailbox::Mailboxes};
+    let dir = TempDir::new("peer");
+    let scope = Mailboxes::default();
+    let a = scope.register("a").unwrap();
+    let b = scope.register("b").unwrap();
+    let run = |mail, script| {
+        let mock = MockClient::new(vec![script]);
+        let mut session = AgentSession::new(dir.0.clone(), mock.clone())
+            .with_mailbox(mail)
+            .echo_only();
+        session
+            .run_turn("test", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+            .unwrap();
+        mock
+    };
+    run(
+        a.clone(),
+        "```echo\nsend 'b', 'question'\nfinish 'queued'\n```",
+    );
+    let client = run(
+        b,
+        "```echo\nms = inbox()\nreply ms[0].id, 'answer'\nfinish 'sent'\n```",
+    );
+    assert!(
+        client.seen_messages.lock().unwrap()[0]
+            .last()
+            .unwrap()
+            .content
+            .contains("question")
+    );
+    let msg = a.drain().pop().unwrap();
+    assert_eq!(msg.from, "b");
+    assert_eq!(msg.reply_to, Some(1));
+    assert_eq!(msg.text, "answer");
+}

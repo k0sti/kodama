@@ -196,6 +196,8 @@ pub struct EchoConfig {
 #[derive(Default)]
 pub(crate) struct Workspace {
     pub limited: bool,
+    pub mail: Option<crate::mailbox::Mailbox>,
+    pub relay: bool,
     pub view: View,
     versions: HashMap<PathBuf, String>,
     pub injected: String,
@@ -370,6 +372,96 @@ pub(crate) fn execute(
 
 fn register_builtins(prelude: &KMap, env: BuiltinEnv) {
     if let Some(workspace) = &env.workspace {
+        let mail = {
+            let state = workspace.lock().unwrap();
+            if state.relay {
+                None
+            } else {
+                state.mail.clone()
+            }
+        };
+        if let Some(mail) = mail {
+            for action in ["agents", "whoami", "inbox", "send", "reply"] {
+                let env = env.clone();
+                let mail = mail.clone();
+                prelude.add_fn(action, move |ctx| {
+                    env.check_cancelled()?;
+                    let num = |n: u64| KValue::Number((n as i64).into());
+                    let (title, result) = match (action, ctx.args()) {
+                        ("whoami", []) => return Ok(KValue::Str(mail.name().into())),
+                        ("agents", []) => {
+                            return Ok(KValue::List(KList::from_slice(
+                                &mail
+                                    .agents()
+                                    .into_iter()
+                                    .map(|s| KValue::Str(s.into()))
+                                    .collect::<Vec<_>>(),
+                            )));
+                        }
+                        ("inbox", []) => {
+                            return Ok(KValue::List(KList::from_slice(
+                                &mail
+                                    .drain()
+                                    .into_iter()
+                                    .map(|m| {
+                                        let map = KMap::new();
+                                        map.insert("id", num(m.id));
+                                        map.insert("from", KValue::Str(m.from.into()));
+                                        map.insert("text", KValue::Str(m.text.into()));
+                                        map.insert(
+                                            "reply_to",
+                                            m.reply_to.map(num).unwrap_or(KValue::Null),
+                                        );
+                                        KValue::Map(map)
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )));
+                        }
+                        ("send", [KValue::Str(to), KValue::Str(text)]) => (
+                            format!(
+                                "send to {}",
+                                to.as_str()
+                                    .chars()
+                                    .filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c))
+                                    .take(64)
+                                    .collect::<String>()
+                            ),
+                            mail.send(to.as_str(), text.as_str()),
+                        ),
+                        (
+                            "reply",
+                            [
+                                KValue::Number(koto::runtime::KNumber::I64(id)),
+                                KValue::Str(text),
+                            ],
+                        ) if *id > 0 => (
+                            format!("reply to #{id}"),
+                            mail.reply(*id as u64, text.as_str()),
+                        ),
+                        _ => return Err(format!("invalid arguments to {action}").into()),
+                    };
+                    let id = env.next_call_id();
+                    (env.on_tool)(ToolEvent::Start {
+                        id: id.clone(),
+                        name: action.into(),
+                        kind: ToolKind::Other,
+                        title,
+                        path: None,
+                        raw_input: json!({}),
+                    });
+                    (env.on_tool)(ToolEvent::Finish {
+                        id,
+                        ok: result.is_ok(),
+                        output: match &result {
+                            Ok(n) => format!("queued #{n}"),
+                            Err(e) => e.clone(),
+                        },
+                        diff: None,
+                    });
+                    result.map(num).map_err(koto::runtime::Error::from)
+                });
+            }
+        }
         for action in ["open", "pin", "close", "say", "finish"] {
             let env = env.clone();
             let workspace = workspace.clone();

@@ -139,6 +139,7 @@ pub fn serve_with_workspace<R: BufRead, W: Write + Send + 'static>(
     let writer = JsonRpcWriter::new(writer);
     let sessions: Arc<Mutex<HashMap<String, Arc<SessionSlot>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let mut scopes = HashMap::<PathBuf, crate::mailbox::Mailboxes>::new();
     let next_session_id = AtomicU64::new(1);
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
@@ -222,7 +223,17 @@ pub fn serve_with_workspace<R: BufRead, W: Write + Send + 'static>(
                             continue;
                         }
                         let session_id = format!("kodama-session-{num}");
-                        let agent = AgentSession::new(cwd, client.clone());
+                        let mut agent = AgentSession::new(cwd.clone(), client.clone());
+                        if echo_only {
+                            let mail = match scopes.entry(cwd).or_default().register(&session_id) {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    writer.send_error(id, -32602, e);
+                                    continue;
+                                }
+                            };
+                            agent = agent.with_mailbox(mail);
+                        }
                         let slot = Arc::new(SessionSlot {
                             agent: Arc::new(Mutex::new(if echo_only {
                                 agent.echo_only()
