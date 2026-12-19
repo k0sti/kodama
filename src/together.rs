@@ -124,6 +124,8 @@ pub enum ChatEvent {
 
 #[derive(Debug, Clone)]
 pub struct ChatResponse {
+    /// False when accounting used the full input rate because cache detail was absent.
+    pub cache_reported: bool,
     /// True if the provider exhausted its generation limit.
     pub truncated: bool,
     pub text: String,
@@ -278,17 +280,22 @@ struct ApiUsage {
 #[derive(Deserialize, Default)]
 struct PromptTokensDetails {
     #[serde(default)]
-    cached_tokens: u64,
+    cached_tokens: Option<u64>,
+}
+
+impl ApiUsage {
+    fn cached(&self) -> Option<u64> {
+        self.prompt_tokens_details
+            .as_ref()
+            .and_then(|d| d.cached_tokens)
+    }
 }
 
 impl From<ApiUsage> for Usage {
     fn from(u: ApiUsage) -> Self {
         Self {
             prompt_tokens: u.prompt_tokens,
-            cached_tokens: u
-                .prompt_tokens_details
-                .map(|d| d.cached_tokens)
-                .unwrap_or(0),
+            cached_tokens: u.cached().unwrap_or(0),
             completion_tokens: u.completion_tokens,
         }
     }
@@ -360,6 +367,7 @@ impl ChatClient for TogetherClient {
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut usage = Usage::default();
+        let mut cache_reported = false;
 
         if content_type.contains("text/event-stream") {
             let reader = BufReader::new(response.into_body().into_reader());
@@ -388,6 +396,7 @@ impl ChatClient for TogetherClient {
                     .map_err(|e| ChatError::Protocol(format!("bad SSE JSON chunk: {e}")))?;
                 truncated |= chunk.truncated();
                 if let Some(u) = chunk.usage {
+                    cache_reported = u.cached().is_some();
                     usage = u.into();
                 }
                 if let Some(choice) = chunk.choices.into_iter().next()
@@ -419,6 +428,7 @@ impl ChatClient for TogetherClient {
                 .map_err(|e| ChatError::Protocol(format!("bad JSON response: {e}")))?;
             truncated = chunk.truncated();
             if let Some(u) = chunk.usage {
+                cache_reported = u.cached().is_some();
                 usage = u.into();
             }
             if let Some(choice) = chunk.choices.into_iter().next()
@@ -441,6 +451,7 @@ impl ChatClient for TogetherClient {
 
         let record = self.config.budget.record(&self.config.model, usage);
         Ok(ChatResponse {
+            cache_reported,
             truncated,
             text,
             reasoning,
@@ -494,4 +505,20 @@ fn length_can_arrive_without_delta_before_usage() {
             .unwrap()
             .truncated()
     );
+}
+
+#[test]
+fn absent_cache_usage_is_distinct_from_zero() {
+    for (details, expected) in [
+        ("null", None),
+        ("{}", None),
+        (r#"{"cached_tokens":null}"#, None),
+        (r#"{"cached_tokens":0}"#, Some(0)),
+        (r#"{"cached_tokens":42}"#, Some(42)),
+    ] {
+        let data = format!(r#"{{"prompt_tokens":50,"prompt_tokens_details":{details}}}"#);
+        let u: ApiUsage = serde_json::from_str(&data).unwrap();
+        assert_eq!(u.cached(), expected);
+        assert_eq!(Usage::from(u).cached_tokens, expected.unwrap_or(0));
+    }
 }

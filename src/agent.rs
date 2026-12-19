@@ -45,6 +45,7 @@ pub enum LoopEvent {
         session_cost: f64,
         call_cost: f64,
         tokens: crate::budget::Usage,
+        cache_reported: bool,
     },
 }
 
@@ -349,6 +350,7 @@ impl AgentSession {
                 session_cost: self.session_cost,
                 call_cost: response.cost_usd,
                 tokens: response.usage,
+                cache_reported: response.cache_reported,
                 used: response.usage.prompt_tokens,
                 size: self.client.context_window(),
                 budget: response.budget,

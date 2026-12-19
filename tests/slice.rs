@@ -100,6 +100,7 @@ impl ChatClient for MockClient {
             },
         );
         Ok(ChatResponse {
+            cache_reported: true,
             truncated: reply.ends_with("[mock-length]"),
             text: reply,
             reasoning: String::new(),

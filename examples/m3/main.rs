@@ -36,6 +36,8 @@ impl Drop for Scratch {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Usage {
+    #[serde(default)]
+    cache_reported: bool,
     cached: u64,
     uncached: u64,
     output: u64,
@@ -59,10 +61,25 @@ enum Provider<'a> {
     Live(&'a Path),
 }
 impl Provider<'_> {
-    fn ask(&self, prompt: &str, report: &mut Report) -> Result<Action> {
+    fn ask(&self, prompt: &str, report: &mut Report, rebuilds: usize) -> Result<Action> {
         if prompt.len() > LIMIT {
             return Err("prompt exceeds 32 KiB".into());
         }
+        let common = report.previous.as_ref().map(|prior| {
+            prior
+                .bytes()
+                .zip(prompt.bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        });
+        report.previous = Some(prompt.to_owned());
+        report.trace.push(Call {
+            shared_prefix_bytes: common,
+            rebuilds,
+            input: None,
+            cached: None,
+            uncached: None,
+        });
         report.calls += 1;
         report.prompt_bytes.push(prompt.len());
         let text = match self {
@@ -102,7 +119,17 @@ impl Provider<'_> {
                     return Err("provider adapter failed".into());
                 }
                 let reply: Reply = serde_json::from_slice(&out.stdout)?;
-                let u = report.usage.get_or_insert_with(Default::default);
+                let call = report.trace.last_mut().unwrap();
+                call.input = Some(reply.usage.uncached + reply.usage.cached);
+                if reply.usage.cache_reported {
+                    call.cached = Some(reply.usage.cached);
+                    call.uncached = Some(reply.usage.uncached);
+                }
+                let u = report.usage.get_or_insert_with(|| Usage {
+                    cache_reported: true,
+                    ..Default::default()
+                });
+                u.cache_reported &= reply.usage.cache_reported;
                 u.cached += reply.usage.cached;
                 u.uncached += reply.usage.uncached;
                 u.output += reply.usage.output;
@@ -114,8 +141,20 @@ impl Provider<'_> {
     }
 }
 
+#[derive(Serialize)]
+struct Call {
+    shared_prefix_bytes: Option<usize>,
+    rebuilds: usize,
+    input: Option<u64>,
+    cached: Option<u64>,
+    uncached: Option<u64>,
+}
+
 #[derive(Default, Serialize)]
 struct Report {
+    #[serde(skip)]
+    previous: Option<String>,
+    trace: Vec<Call>,
     task: &'static str,
     revision: String,
     arm: String,
@@ -179,7 +218,7 @@ fn exercise(arm: Arm, provider: &Provider, ctx: &mut Context, report: &mut Repor
         }
         let instruction = r#"Review the current selection. Do not edit yet. Record a task note (at most 256 bytes) as {"note":"..."}."#;
         let prompt = render_prompt(ctx, root, &note, instruction)?;
-        let Action::Note { note: next } = provider.ask(&prompt, report)? else {
+        let Action::Note { note: next } = provider.ask(&prompt, report, ctx.rebuilds)? else {
             return Err("expected review note".into());
         };
         if next.len() > 256 {
@@ -196,7 +235,7 @@ fn exercise(arm: Arm, provider: &Provider, ctx: &mut Context, report: &mut Repor
     }
     let files = loop {
         let prompt = render_prompt(ctx, root, &note, PATCH)?;
-        match provider.ask(&prompt, report)? {
+        match provider.ask(&prompt, report, ctx.rebuilds)? {
             Action::Batch { files } => break files,
             Action::Open { open }
                 if report.extra_reopens < 2
@@ -314,6 +353,15 @@ mod tests {
             assert!(row.rebuilds > 0);
             assert_eq!((row.mandatory_reopens, row.extra_reopens), (2, 0));
             assert_eq!(row.calls, 4);
+            assert_eq!(row.trace.len(), 4);
+            assert_eq!(row.trace[0].shared_prefix_bytes, None);
+            assert!(row.trace[1].shared_prefix_bytes.unwrap() >= GOAL.len());
+            assert!(
+                row.trace
+                    .iter()
+                    .all(|c| c.cached.is_none() && c.uncached.is_none())
+            );
+            assert_eq!(row.trace[3].rebuilds, row.rebuilds);
             assert!(row.prompt_bytes.iter().all(|n| *n <= LIMIT));
             assert_eq!(row.changed, BTreeSet::from(TARGETS.map(PathBuf::from)));
             assert_eq!(row.diff.len(), 2);

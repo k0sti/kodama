@@ -609,6 +609,7 @@ fn emit_loop_event(
             call_cost,
             session_cost,
             tokens,
+            cache_reported,
             ..
         } => {
             activity.charge(writer, session_id, call_cost);
@@ -616,7 +617,7 @@ fn emit_loop_event(
                 session_id,
                 json!({
                     "sessionUpdate": "usage_update",
-                    "_meta":{"kodama.dev/usage":{"cached":tokens.cached_tokens,"output":tokens.completion_tokens,"call_usd":call_cost}},
+                    "_meta":{"kodama.dev/usage":{"cached":cache_reported.then_some(tokens.cached_tokens),"output":tokens.completion_tokens,"call_usd":call_cost}},
                     "used": used,
                     "size": size,
                     "cost": {

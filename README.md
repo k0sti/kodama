@@ -289,3 +289,16 @@ object with a string `text` and a `usage` object containing integer
 `cached`, `uncached`, `output` token counts and `nano_usd` cost. Keep
 credentials in the adapter. Live wall time includes adapter startup,
 fixture creation, model calls, verification and cleanup.
+
+Each benchmark row includes a per-call `trace`. The first call has no
+previous prompt. Later calls record the number of identical leading
+UTF-8 bytes shared with the preceding prompt in that arm, and the
+cumulative rebuild count. This comparison excludes provider formatting.
+It cannot identify which tokens the provider reused.
+
+Adapters should include `cache_reported: true` in `usage` only when the
+provider supplies cache counts. Otherwise the trace leaves cached and
+uncached tokens null. Aggregate counts are accounting estimates when
+`usage.cache_reported` is false. Kodama's Together adapter charges the
+full input rate for missing cache details. ACP usage metadata reports
+a null cached count for that case and zero for an explicit zero.
