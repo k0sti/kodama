@@ -100,6 +100,7 @@ impl ChatClient for MockClient {
             },
         );
         Ok(ChatResponse {
+            truncated: reply.ends_with("[mock-length]"),
             text: reply,
             reasoning: String::new(),
             usage: rec.usage,
@@ -728,6 +729,22 @@ fn incomplete_scripts_do_not_loop_or_execute() {
 }
 
 #[test]
+fn incomplete_then_complete_script_recovers() {
+    use kodama::agent::AgentSession;
+    let dir = TempDir::new("recover");
+    let mock = MockClient::new(vec![
+        "```echo\ncreate 'x', 'bad'",
+        "```echo\ncreate 'x', 'good'\nfinish 'ok'\n```",
+    ]);
+    let mut session = AgentSession::new(dir.0.clone(), mock.clone()).echo_only();
+    session
+        .run_turn("write", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+        .unwrap();
+    assert_eq!(fs::read_to_string(dir.0.join("x")).unwrap(), "good");
+    assert_eq!(mock.seen_messages.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn echo_peer_delivery_and_correlated_reply() {
     use kodama::{agent::AgentSession, mailbox::Mailboxes};
     let dir = TempDir::new("peer");
@@ -884,4 +901,40 @@ fn echo_set_changes_only_the_frontmatter_scalar() {
         fs::read_to_string(&path).unwrap(),
         original.replacen("active", "in-review", 1)
     );
+}
+
+#[test]
+fn truncated_closed_fence_never_executes() {
+    use kodama::agent::AgentSession;
+    let dir = TempDir::new("truncated");
+    let mock = MockClient::new(vec![
+        "```echo\ncreate 'x', 'bad'\n```\n[mock-length]",
+        "```echo\ncreate 'x', 'good'\nfinish 'done'\n```",
+    ]);
+    let mut session = AgentSession::new(dir.0.clone(), mock.clone()).echo_only();
+    session
+        .run_turn("write", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+        .unwrap();
+    assert_eq!(fs::read_to_string(dir.0.join("x")).unwrap(), "good");
+    let calls = mock.seen_messages.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].last().unwrap().content.contains("Output limit"));
+    assert!(!calls[1].iter().any(|m| m.content.contains("bad")));
+}
+
+#[test]
+fn repeated_script_errors_stop_before_round_limit() {
+    use kodama::agent::{AgentSession, StopReason};
+    let dir = TempDir::new("syntax");
+    let mock = MockClient::new(vec!["```echo\nx = (\n```"; 4]);
+    let mut session = AgentSession::new(dir.0.clone(), mock.clone()).echo_only();
+    assert_eq!(
+        session
+            .run_turn("write", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+            .unwrap(),
+        StopReason::MaxTurnRequests
+    );
+    let calls = mock.seen_messages.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].last().unwrap().content.contains("literal braces"));
 }

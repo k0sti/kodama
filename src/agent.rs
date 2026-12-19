@@ -181,6 +181,8 @@ impl AgentSession {
         self.messages.push(ChatMessage::user(user_prompt));
 
         let mut incomplete = false;
+        let mut script_failures = 0;
+        let mut last_failure = String::new();
         for round in 0..self.max_rounds {
             if cancelled.load(Ordering::SeqCst) {
                 return Ok(StopReason::Cancelled);
@@ -238,20 +240,39 @@ impl AgentSession {
             self.messages
                 .push(ChatMessage::assistant(assistant_text.clone()));
 
-            let blocks = extract_echo_blocks(&assistant_text);
-            if blocks.is_empty() && self.strict {
+            // Even a closed fence may be just the first action of a truncated answer.
+            let blocks = if response.truncated {
+                Vec::new()
+            } else {
+                extract_echo_blocks(&assistant_text)
+            };
+            if response.truncated && !self.strict {
+                self.messages.pop();
+                sink(LoopEvent::TextChunk(
+                    "\n[Kodama] Output limit reached. No commands from this response ran.".into(),
+                ));
+                return Ok(StopReason::MaxTurnRequests);
+            }
+            if self.strict && blocks.len() != 1 {
                 self.messages.pop();
                 if incomplete {
-                    sink(LoopEvent::TextChunk(
-                        "Stopped after two incomplete Echo responses. Retry with smaller edits."
-                            .into(),
-                    ));
+                    let reason = if response.truncated {
+                        "Provider output limit reached on retry."
+                    } else {
+                        "Expected exactly one complete Echo block on retry."
+                    };
+                    sink(LoopEvent::TextChunk(format!(
+                        "{reason} Neither rejected response ran. Retry with a smaller edit."
+                    )));
                     return Ok(StopReason::MaxTurnRequests);
                 }
                 incomplete = true;
-                self.messages.push(ChatMessage::user(
-                    "No complete Echo block. Return one closed fenced echo block under 500 tokens. Create a small file then append in later rounds. Use finish for a plain answer.",
-                ));
+                let retry = if response.truncated {
+                    "Output limit reached. Nothing in that response ran. Start again with just the first small action (<200 tokens), close the echo fence and wait. Split files across create and append calls."
+                } else {
+                    "Expected exactly one complete fenced echo block. Nothing in that response ran. Return one closed block under 500 tokens. Use finish for a plain answer."
+                };
+                self.messages.push(ChatMessage::user(retry));
                 continue;
             }
             if blocks.is_empty() {
@@ -308,6 +329,21 @@ impl AgentSession {
                     feedback.push_str("[Echo result]\n");
                 }
                 feedback.push_str(&outcome.format_for_model());
+                if self.strict && outcome.error.is_some() && outcome.tool_calls == 0 {
+                    if last_failure != *block {
+                        last_failure.clone_from(block);
+                        script_failures = 0;
+                    }
+                    script_failures += 1;
+                    if script_failures >= 3 {
+                        self.messages.push(ChatMessage::user(feedback));
+                        sink(LoopEvent::TextChunk("Stopped after the same Echo script failed three times before calling a tool. Earlier edits may already be saved.".into()));
+                        return Ok(StopReason::MaxTurnRequests);
+                    }
+                    feedback.push_str("\nSimplify the script. For source code use Koto raw strings such as r#'fn example() {}'# with literal braces and real line breaks. Never insert placeholders. Reopen the affected lines before retrying an edit.\n");
+                } else {
+                    script_failures = 0;
+                }
             }
 
             let snap = self.client.budget().snapshot();

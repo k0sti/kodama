@@ -124,6 +124,8 @@ pub enum ChatEvent {
 
 #[derive(Debug, Clone)]
 pub struct ChatResponse {
+    /// True if the provider exhausted its generation limit.
+    pub truncated: bool,
     pub text: String,
     pub reasoning: String,
     pub usage: Usage,
@@ -176,11 +178,17 @@ pub struct TogetherConfig {
 }
 
 pub struct TogetherClient {
+    reasoning_enabled: Option<bool>,
     config: TogetherConfig,
     agent: ureq::Agent,
 }
 
 impl TogetherClient {
+    /// Select a reasoning mode on hybrid models. Leave unset for other providers.
+    pub fn with_reasoning(mut self, enabled: bool) -> Self {
+        self.reasoning_enabled = Some(enabled);
+        self
+    }
     pub fn new(config: TogetherConfig) -> Self {
         ensure_crypto_provider();
         let agent_config = ureq::Agent::config_builder()
@@ -192,9 +200,15 @@ impl TogetherClient {
             .build();
         Self {
             config,
+            reasoning_enabled: None,
             agent: ureq::Agent::new_with_config(agent_config),
         }
     }
+}
+
+#[derive(Serialize)]
+struct ReasoningMode {
+    enabled: bool,
 }
 
 #[derive(Serialize)]
@@ -204,6 +218,8 @@ struct StreamOptions {
 
 #[derive(Serialize)]
 struct ChatCompletionRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<ReasoningMode>,
     model: &'a str,
     messages: &'a [ChatMessage],
     stream: bool,
@@ -223,10 +239,20 @@ struct StreamChunk {
 
 #[derive(Deserialize)]
 struct StreamChoice {
+    finish_reason: Option<String>,
     #[serde(default)]
     delta: Option<StreamDelta>,
     #[serde(default)]
     message: Option<StreamDelta>,
+}
+
+impl StreamChunk {
+    fn truncated(&self) -> bool {
+        self.choices
+            .first()
+            .and_then(|c| c.finish_reason.as_deref())
+            == Some("length")
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -288,6 +314,9 @@ impl ChatClient for TogetherClient {
             self.config.base_url.trim_end_matches('/')
         );
         let payload = ChatCompletionRequest {
+            reasoning: self
+                .reasoning_enabled
+                .map(|enabled| ReasoningMode { enabled }),
             model: &self.config.model,
             messages,
             stream: true,
@@ -327,6 +356,7 @@ impl ChatClient for TogetherClient {
             return Err(ChatError::Transport(format!("HTTP {status}: {snippet}")));
         }
 
+        let mut truncated = false;
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut usage = Usage::default();
@@ -356,6 +386,7 @@ impl ChatClient for TogetherClient {
                 }
                 let chunk: StreamChunk = serde_json::from_str(data)
                     .map_err(|e| ChatError::Protocol(format!("bad SSE JSON chunk: {e}")))?;
+                truncated |= chunk.truncated();
                 if let Some(u) = chunk.usage {
                     usage = u.into();
                 }
@@ -386,6 +417,7 @@ impl ChatClient for TogetherClient {
                 .map_err(|e| ChatError::Transport(e.to_string()))?;
             let chunk: StreamChunk = serde_json::from_str(&raw)
                 .map_err(|e| ChatError::Protocol(format!("bad JSON response: {e}")))?;
+            truncated = chunk.truncated();
             if let Some(u) = chunk.usage {
                 usage = u.into();
             }
@@ -409,6 +441,7 @@ impl ChatClient for TogetherClient {
 
         let record = self.config.budget.record(&self.config.model, usage);
         Ok(ChatResponse {
+            truncated,
             text,
             reasoning,
             usage,
@@ -441,4 +474,24 @@ mod tests {
         assert!(!debug.contains("super-secret"));
         assert!(debug.contains("REDACTED"));
     }
+}
+
+#[test]
+fn length_can_arrive_without_delta_before_usage() {
+    let mut truncated = false;
+    for chunk in [
+        r#"{"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}"#,
+        r#"{"choices":[{"finish_reason":"length"}]}"#,
+        r#"{"choices":[]}"#,
+    ] {
+        truncated |= serde_json::from_str::<StreamChunk>(chunk)
+            .unwrap()
+            .truncated();
+    }
+    assert!(truncated);
+    assert!(
+        !serde_json::from_str::<StreamChunk>(r#"{"choices":[{"finish_reason":"stop"}]}"#)
+            .unwrap()
+            .truncated()
+    );
 }
