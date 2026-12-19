@@ -102,33 +102,40 @@ impl EchoOutcome {
     }
 }
 
-/// Extracts all fenced ```` ```echo ```` blocks from assistant text.
+/// Only closed backtick Echo fences are actions. Track other fences as well
+/// so examples inside documentation never become separate action blocks.
 pub fn extract_echo_blocks(text: &str) -> Vec<String> {
     let mut blocks = Vec::new();
-    let mut active_fence: Option<usize> = None;
+    let mut active = None;
     let mut current = String::new();
 
     for line in text.lines() {
-        let trimmed = line.trim_start();
-        if let Some(fence_len) = active_fence {
-            let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
-            if ticks >= fence_len && trimmed[ticks..].trim().is_empty() {
-                blocks.push(std::mem::take(&mut current));
-                active_fence = None;
-            } else {
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        let marker = trimmed.as_bytes().first().copied();
+        let width = if indent <= 3 && matches!(marker, Some(b'`' | b'~')) {
+            trimmed.bytes().take_while(|&b| Some(b) == marker).count()
+        } else {
+            0
+        };
+        let info = trimmed[width..].trim();
+        if let Some((opening, minimum, echo)) = active {
+            if marker == opening && width >= minimum && info.is_empty() {
+                if echo {
+                    blocks.push(std::mem::take(&mut current));
+                }
+                active = None;
+            } else if echo {
                 current.push_str(line);
                 current.push('\n');
             }
-        } else {
-            let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
-            if ticks >= 3 {
-                let info = trimmed[ticks..].trim();
-                let lang = info.split_whitespace().next().unwrap_or("");
-                if lang.eq_ignore_ascii_case("echo") {
-                    active_fence = Some(ticks);
-                    current.clear();
-                }
-            }
+        } else if width >= 3 && !(marker == Some(b'`') && info.contains('`')) {
+            let echo = marker == Some(b'`')
+                && info
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|lang| lang.eq_ignore_ascii_case("echo"));
+            active = Some((marker, width, echo));
         }
     }
 

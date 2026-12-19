@@ -256,6 +256,43 @@ b.spent_usd > 0
 }
 
 #[test]
+fn echo_examples_are_literal_inside_other_fences() {
+    for (open, close) in [("````markdown", "````"), ("~~~", "~~~"), ("````", "`````")] {
+        let reply = format!(
+            "{open}\n```echo\nprint 'example'\n```\n{close}\n```echo\nprint 'first'\n```\n```echo\nprint 'second'\n```"
+        );
+        assert_eq!(
+            extract_echo_blocks(&reply),
+            ["print 'first'\n", "print 'second'\n"]
+        );
+    }
+    assert!(extract_echo_blocks("~~~md\n```echo\nprint 'example'\n```").is_empty());
+    assert!(extract_echo_blocks("    ```echo\n    print 'example'\n    ```").is_empty());
+    assert!(extract_echo_blocks("```echo\nprint 'unfinished'").is_empty());
+}
+
+#[test]
+fn echo_example_does_not_edit_the_workspace_or_start_another_round() {
+    use kodama::agent::{AgentSession, StopReason};
+    let dir = TempDir::new("literal-echo");
+    let file = dir.0.join("note.txt");
+    fs::write(&file, "draft").unwrap();
+    let mock = MockClient::new(vec![
+        "````markdown\n```echo\nedit \"note.txt\", \"draft\", \"changed\"\n```\n````",
+    ]);
+    let mut session = AgentSession::new(dir.0.clone(), mock).with_max_rounds(1);
+    let result = session
+        .run_turn(
+            "Show an example",
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "draft");
+    assert_eq!(result, StopReason::EndTurn);
+}
+
+#[test]
 fn extract_echo_blocks_handles_nested_fences() {
     let reply = "Thinking...\n````echo\nx = 1\n````\nMore text\n```rust\nfn a() {}\n```\n```echo\nread \"a\"\n```";
     let blocks = extract_echo_blocks(reply);
