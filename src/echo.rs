@@ -53,6 +53,11 @@ pub struct ToolDiff {
 
 #[derive(Debug, Clone)]
 pub enum ToolEvent {
+    Plan {
+        steps: Vec<String>,
+        current: usize,
+    },
+    Progress(String),
     BatchFinish {
         id: String,
         output: String,
@@ -240,6 +245,7 @@ pub struct EchoConfig {
 
 #[derive(Default)]
 pub(crate) struct Workspace {
+    pub plan: Vec<String>,
     pub limited: bool,
     pub mail: Option<crate::mailbox::Mailbox>,
     pub relay: bool,
@@ -432,8 +438,76 @@ fn target_args<'a>(args: &[&'a str], text: &'a str) -> Result<(&'a str, Vec<&'a 
     }
 }
 
+fn public_label(text: &str) -> Result<String, koto::runtime::Error> {
+    let s = text.trim();
+    if s.is_empty() || s.chars().count() > 160 || s.chars().any(char::is_control) {
+        return Err("expected a short public label (1–160 characters, one line)".into());
+    }
+    Ok(s.into())
+}
+
+fn register_activity(prelude: &KMap, env: &BuiltinEnv, workspace: &Arc<Mutex<Workspace>>) {
+    if workspace.lock().unwrap().relay {
+        return;
+    }
+    let state = workspace.clone();
+    let progress = env.clone();
+    let sent = AtomicBool::new(false);
+    prelude.add_fn("progress", move |ctx| {
+        progress.check_cancelled()?;
+        let [KValue::Str(text)] = ctx.args() else {
+            return Err("progress expects one string".into());
+        };
+        let label = public_label(text.as_str())?;
+        if sent.swap(true, Ordering::Relaxed) {
+            return Err("only one progress update per script".into());
+        }
+        (progress.on_tool)(ToolEvent::Progress(label));
+        Ok(KValue::Null)
+    });
+    let env = env.clone();
+    let updates = AtomicU64::new(0);
+    prelude.add_fn("plan", move |ctx| {
+        env.check_cancelled()?;
+        let [
+            KValue::Number(koto::runtime::KNumber::I64(index)),
+            labels @ ..,
+        ] = ctx.args()
+        else {
+            return Err("plan expects step number then optional step labels".into());
+        };
+        if labels.len() > 12 || *index < 0 {
+            return Err("expected 1–12 steps, 0 marks all complete".into());
+        }
+        let mut state = state.lock().unwrap();
+        let steps = if labels.is_empty() {
+            state.plan.clone()
+        } else {
+            labels
+                .iter()
+                .map(|arg| match arg {
+                    KValue::Str(label) => public_label(label.as_str()),
+                    _ => Err(koto::runtime::Error::from("step labels must be strings")),
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let current = *index as usize;
+        if steps.is_empty() || current > steps.len() {
+            return Err("plan step outside current checklist".into());
+        }
+        if updates.fetch_add(1, Ordering::Relaxed) >= 12 {
+            return Err("too many plan updates".into());
+        }
+        state.plan.clone_from(&steps);
+        drop(state);
+        (env.on_tool)(ToolEvent::Plan { steps, current });
+        Ok(KValue::Null)
+    });
+}
+
 fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
     if let Some(workspace) = &env.workspace {
+        register_activity(prelude, &env, workspace);
         let mail = {
             let state = workspace.lock().unwrap();
             if state.relay {

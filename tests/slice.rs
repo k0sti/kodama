@@ -1134,3 +1134,76 @@ fn batch_checks_every_snapshot_and_refreshes_on_success() {
             .any(|m| m.content.contains("stale file"))
     );
 }
+
+#[test]
+fn live_activity_follows_client_capabilities() {
+    for notices in [false, true] {
+        let dir = TempDir::new("activity");
+        let mock = MockClient::new(vec![
+            "not for display[mock-length]",
+            "```echo\nplan 1, 'Inspect', 'Verify'\nprogress 'Scanning'\n```",
+            "```echo\nplan 2\n```",
+            "```echo\nplan 0\nfinish 'ok'\n```",
+        ]);
+        let caps = if notices {
+            json!({"session":{"notices":{}}})
+        } else {
+            json!({})
+        };
+        let input = format!(
+            "{}\n{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":caps}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":dir.0,"mcpServers":[]}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"kodama-session-1","prompt":[{"type":"text","text":"check"}]}})
+        );
+        let path = dir.0.join("out");
+        acp::serve_with_workspace(
+            Cursor::new(input),
+            fs::File::create(&path).unwrap(),
+            mock,
+            true,
+            |_, _| Ok(dir.0.clone()),
+        )
+        .unwrap();
+        let raw = fs::read_to_string(path).unwrap();
+        let updates: Vec<_> = raw
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["params"]["update"].clone())
+            .collect();
+        let of_kind = |kind: &str| {
+            updates
+                .iter()
+                .filter(|u| u["sessionUpdate"] == kind)
+                .collect::<Vec<_>>()
+        };
+        let plans = of_kind("plan");
+        assert_eq!(plans.len(), 3, "{raw}");
+        assert_eq!(plans[0]["entries"][0]["status"], "in_progress");
+        assert_eq!(plans[1]["entries"][1]["status"], "in_progress");
+        assert!(
+            plans[2]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["status"] == "completed")
+        );
+        assert_eq!(of_kind("notice").len(), usize::from(notices));
+        assert_eq!(of_kind("usage_update").len(), 4);
+        assert!(!raw.contains("not for display"));
+        assert!(
+            updates
+                .iter()
+                .any(|u| u["_meta"]["kodama.dev/activity"]["phase"] == "retry")
+        );
+        assert!(raw.contains("Scanning"));
+        assert!(
+            of_kind("agent_message_chunk")
+                .iter()
+                .all(|u| !u.to_string().contains("Scanning"))
+        );
+        let start = of_kind("tool_call")[0];
+        let end = *of_kind("tool_call_update").last().unwrap();
+        assert_eq!(end["toolCallId"], start["toolCallId"]);
+        assert_eq!(end["status"], "completed");
+    }
+}

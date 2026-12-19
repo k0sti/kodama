@@ -30,6 +30,11 @@ impl StopReason {
 
 #[derive(Debug, Clone)]
 pub enum LoopEvent {
+    Round {
+        number: usize,
+        limit: usize,
+    },
+    Retry(&'static str),
     TextChunk(String),
     ThoughtChunk(String),
     Tool(ToolEvent),
@@ -37,6 +42,9 @@ pub enum LoopEvent {
         used: u64,
         size: u64,
         budget: BudgetSnapshot,
+        session_cost: f64,
+        call_cost: f64,
+        tokens: crate::budget::Usage,
     },
 }
 
@@ -51,6 +59,7 @@ pub struct AgentSession {
     turn_starts: Vec<usize>,
     call_counter: Arc<AtomicU64>,
     max_rounds: usize,
+    session_cost: f64,
 }
 
 impl AgentSession {
@@ -65,6 +74,7 @@ impl AgentSession {
             turn_starts: Vec::new(),
             call_counter: Arc::new(AtomicU64::new(0)),
             max_rounds: DEFAULT_MAX_ROUNDS,
+            session_cost: 0.0,
         }
     }
 
@@ -176,7 +186,12 @@ impl AgentSession {
         cancelled: Arc<AtomicBool>,
         sink: LoopSink,
     ) -> Result<StopReason, String> {
-        self.workspace.lock().unwrap().done = false;
+        let report = {
+            let mut state = self.workspace.lock().unwrap();
+            state.done = false;
+            state.plan.clear();
+            self.strict && !state.relay
+        };
         self.turn_starts.push(self.messages.len());
         self.messages.push(ChatMessage::user(user_prompt));
 
@@ -234,6 +249,12 @@ impl AgentSession {
                     self.messages.push(ChatMessage::user(text));
                 }
             }
+            if report {
+                sink(LoopEvent::Round {
+                    number: round + 1,
+                    limit: self.max_rounds,
+                });
+            }
             let result = self
                 .client
                 .chat(&self.messages, &cancelled, &mut on_chat_event);
@@ -248,8 +269,12 @@ impl AgentSession {
                 Err(err) => return Err(err.to_string()),
             };
 
+            self.session_cost += response.cost_usd;
             sink(LoopEvent::Usage {
-                used: response.budget.last_context_tokens,
+                session_cost: self.session_cost,
+                call_cost: response.cost_usd,
+                tokens: response.usage,
+                used: response.usage.prompt_tokens,
                 size: self.client.context_window(),
                 budget: response.budget,
             });
@@ -287,6 +312,13 @@ impl AgentSession {
                     return Ok(StopReason::MaxTurnRequests);
                 }
                 incomplete = true;
+                if report {
+                    sink(LoopEvent::Retry(if response.truncated {
+                        "Output limit reached"
+                    } else {
+                        "Incomplete Echo response"
+                    }));
+                }
                 let retry = if response.truncated {
                     "Output limit reached. Nothing in that response ran. Start again with just the first small action (<200 tokens), close the echo fence and wait. Split files across create and append calls."
                 } else {
@@ -361,6 +393,9 @@ impl AgentSession {
                         sink(LoopEvent::TextChunk("Stopped after the same Echo script failed three times before calling a tool. Earlier edits may already be saved.".into()));
                         return Ok(StopReason::MaxTurnRequests);
                     }
+                    if report && round + 1 < self.max_rounds {
+                        sink(LoopEvent::Retry("Echo script error"));
+                    }
                     feedback.push_str("\nSimplify the script. For literal braces use target with a file fence, or a Koto raw string. Never insert placeholders. Reopen the affected lines before retrying an edit.\n");
                 } else {
                     script_failures = 0;
@@ -372,12 +407,6 @@ impl AgentSession {
                 "[Budget: spent ${:.6} / ${:.2}, remaining ${:.6}]\n",
                 snap.spent_usd, snap.cap_usd, snap.remaining_usd
             ));
-
-            sink(LoopEvent::Usage {
-                used: snap.last_context_tokens,
-                size: self.client.context_window(),
-                budget: snap,
-            });
 
             self.messages.push(ChatMessage::user(feedback));
         }

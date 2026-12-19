@@ -206,6 +206,28 @@ messages on its next model call. Use `ms = inbox()` to consume them, then
 limited to 1024 bytes each and eight pending per recipient. An idle peer
 needs a turn before it can answer.
 
+## Live activity in Echo turns
+
+Start a checklist with `plan 1, 'Inspect', 'Edit', 'Verify'`. Advance it
+with `plan 2` and `plan 3` in later scripts. Use `plan 0` once all steps
+are complete. A new list replaces the old one. Plans last one turn and
+support up to 12 steps. Use `progress 'Checking tests'` once per script
+to publish a status. Keep each label to one public line of 1–160
+characters. Leave secrets, file contents and private reasoning out.
+
+ACP clients receive plan updates and one changing tool row with the
+round, elapsed time at each transition, Echo retries and turn cost.
+Progress uses notices when the client advertises them and the tool row
+otherwise. Usage reports the last call's prompt tokens and cumulative
+cost since the session opened. The spending limit remains shared.
+
+With the Studio bridge installed, run `kodama-msg list` and then
+`kodama-msg watch SESSION` using the listed session ID. Add `--json`
+for JSON Lines or `--until-idle` to stop after the current or next turn.
+Watch reports public activity and a heartbeat during quiet periods.
+It excludes chat text, tool arguments, results and diffs. A slow
+subscriber may disconnect and can rejoin for a fresh snapshot.
+
 ## License
 
 Copyright 2026 Kosti Rytkönen and Kodama contributors. Licensed under either

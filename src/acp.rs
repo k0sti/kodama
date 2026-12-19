@@ -1,3 +1,5 @@
+mod activity;
+use activity::Activity;
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -58,6 +60,7 @@ struct SessionSlot {
 
 #[derive(Clone)]
 struct JsonRpcWriter {
+    notices: bool,
     history: Option<Arc<Mutex<crate::stream::Streams>>>,
     out: Arc<Mutex<Box<dyn Write + Send>>>,
 }
@@ -65,6 +68,7 @@ struct JsonRpcWriter {
 impl JsonRpcWriter {
     fn new<W: Write + Send + 'static>(writer: W) -> Self {
         Self {
+            notices: false,
             history: None,
             out: Arc::new(Mutex::new(Box::new(writer))),
         }
@@ -183,8 +187,10 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
         match req.method.as_str() {
             "initialize" => {
                 let Some(id) = req.id else { continue };
+                let notices = req.params["clientCapabilities"]["session"]["notices"].is_object();
                 match serde_json::from_value::<InitializeParams>(req.params) {
                     Ok(params) => {
+                        writer.notices = notices;
                         if params.protocol_version != ACP_PROTOCOL_VERSION {
                             eprintln!(
                                 "[kodama] client requested ACP v{}, advertising v{}",
@@ -410,10 +416,12 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
                 }
 
                 let handle = thread::spawn(move || {
+                    let activity = Arc::new(Mutex::new(Activity::new()));
+                    let live = activity.clone();
                     let sink_writer = writer_clone.clone();
                     let sink_sid = session_id.clone();
                     let sink: LoopSink = Arc::new(move |event| {
-                        emit_loop_event(&sink_writer, &sink_sid, event);
+                        emit_loop_event(&sink_writer, &sink_sid, event, &mut live.lock().unwrap());
                     });
 
                     let outcome = {
@@ -421,6 +429,11 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
                         agent.run_turn(&prompt_text, cancelled.clone(), sink)
                     };
 
+                    activity.lock().unwrap().finish(
+                        &writer_clone,
+                        &session_id,
+                        outcome.as_ref().map(|r| r.as_acp_str()).unwrap_or("error"),
+                    );
                     {
                         let mut active = slot.active_cancel.lock().expect("cancel mutex poisoned");
                         *active = None;
@@ -482,8 +495,36 @@ fn flatten_prompt_blocks(blocks: &[Value]) -> String {
     parts.join("\n")
 }
 
-fn emit_loop_event(writer: &JsonRpcWriter, session_id: &str, event: LoopEvent) {
+fn emit_loop_event(
+    writer: &JsonRpcWriter,
+    session_id: &str,
+    event: LoopEvent,
+    activity: &mut Activity,
+) {
     match event {
+        LoopEvent::Round { number, limit } => activity.round(writer, session_id, number, limit),
+        LoopEvent::Retry(reason) => activity.retry(writer, session_id, reason),
+        LoopEvent::Tool(ToolEvent::Progress(text)) => activity.progress(writer, session_id, &text),
+        LoopEvent::Tool(ToolEvent::Plan { steps, current }) => {
+            let entries: Vec<_> = steps
+                .into_iter()
+                .enumerate()
+                .map(|(i, content)| {
+                    let status = if current == 0 || i + 1 < current {
+                        "completed"
+                    } else if i + 1 == current {
+                        "in_progress"
+                    } else {
+                        "pending"
+                    };
+                    json!({"content":content,"priority":"medium","status":status})
+                })
+                .collect();
+            writer.send_session_update(
+                session_id,
+                json!({"sessionUpdate":"plan","entries":entries}),
+            );
+        }
         LoopEvent::TextChunk(text) => {
             writer.send_session_update(
                 session_id,
@@ -540,15 +581,24 @@ fn emit_loop_event(writer: &JsonRpcWriter, session_id: &str, event: LoopEvent) {
         LoopEvent::Tool(ToolEvent::BatchFinish { id, output, diffs }) => {
             send_tool_result(writer, session_id, id, true, output, diffs)
         }
-        LoopEvent::Usage { used, size, budget } => {
+        LoopEvent::Usage {
+            used,
+            size,
+            call_cost,
+            session_cost,
+            tokens,
+            ..
+        } => {
+            activity.charge(writer, session_id, call_cost);
             writer.send_session_update(
                 session_id,
                 json!({
                     "sessionUpdate": "usage_update",
+                    "_meta":{"kodama.dev/usage":{"cached":tokens.cached_tokens,"output":tokens.completion_tokens,"call_usd":call_cost}},
                     "used": used,
                     "size": size,
                     "cost": {
-                        "amount": budget.spent_usd,
+                        "amount": session_cost,
                         "currency": "USD",
                     }
                 }),
