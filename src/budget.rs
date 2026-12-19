@@ -85,6 +85,21 @@ impl BudgetSnapshot {
     }
 }
 
+impl fmt::Display for BudgetSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "spent ${:.6}/${:.2} calls={} tokens in={} cached={} out={}",
+            self.spent_usd,
+            self.cap_usd,
+            self.calls,
+            self.input_tokens,
+            self.cached_tokens,
+            self.output_tokens,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CallRecord {
     pub call_cost_usd: f64,
@@ -251,5 +266,23 @@ mod tests {
         assert!((rec.call_cost_usd - 0.001353).abs() < 1e-9);
         assert!(!rec.snapshot.ok());
         assert!(budget.check_available().is_err());
+    }
+
+    #[test]
+    fn snapshot_display_is_concise() {
+        let snapshot = BudgetSnapshot {
+            spent_usd: 0.001353,
+            cap_usd: 1.0,
+            remaining_usd: 0.998647,
+            input_tokens: 1_000,
+            cached_tokens: 500,
+            output_tokens: 1_000,
+            last_context_tokens: 2_000,
+            calls: 3,
+        };
+        assert_eq!(
+            snapshot.to_string(),
+            "spent $0.001353/$1.00 calls=3 tokens in=1000 cached=500 out=1000"
+        );
     }
 }
