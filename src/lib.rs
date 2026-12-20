@@ -2,6 +2,8 @@
 
 pub mod acp;
 pub mod agent;
+/// A registered agent's shared event stream, also written by Kota's web UI.
+pub mod agent_log;
 pub mod budget;
 pub mod context;
 pub mod echo;

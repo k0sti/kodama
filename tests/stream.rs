@@ -59,3 +59,52 @@ fn action_receipt_excludes_tool_payloads_and_ignores_late_updates() {
     assert!(!text.contains("private") && !text.contains("late"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn registered_agent_shares_zed_turns_in_its_event_stream() {
+    let root = std::env::temp_dir().join(format!("kodama-shared-{}", std::process::id()));
+    let agent = root.join("agents/scout");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(agent.join("agent.md"), "---\nruntime: kodama\n---\n").unwrap();
+    let log = kodama::agent_log::AgentLog::open(&agent, "zed").unwrap();
+    let mut logs = Streams::new(&root.join("threads"), "Kodama").with_agent(log);
+    logs.start(&json!({"method":"session/prompt","id":3,"params":{"sessionId":"t1","prompt":[{"type":"text","text":"hello"}]}})).unwrap();
+    for (kind, text) in [
+        ("agent_thought_chunk", "hidden"),
+        ("agent_message_chunk", "hi there"),
+    ] {
+        logs.receive(&json!({"method":"session/update","params":{"sessionId":"t1","update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}}})).unwrap();
+    }
+    logs.receive(&json!({"id":3,"result":{"stopReason":"end_turn"}}))
+        .unwrap();
+    // Zed's own thread history is unchanged.
+    assert!(
+        fs::read_to_string(logs.path("t1").unwrap())
+            .unwrap()
+            .contains("hi there")
+    );
+    let events: Vec<serde_json::Value> = fs::read_to_string(agent.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        (&events[0]["kind"], &events[0]["text"]),
+        (&json!("user"), &json!("hello"))
+    );
+    assert_eq!(
+        (&events[1]["text"], &events[1]["status"]),
+        (&json!("hi there"), &json!("done"))
+    );
+    assert!(
+        !fs::read_to_string(agent.join("events.jsonl"))
+            .unwrap()
+            .contains("hidden")
+    );
+    // Without agent.md there is no shared stream.
+    let unregistered = root.join("agents/other");
+    fs::create_dir_all(&unregistered).unwrap();
+    assert!(kodama::agent_log::AgentLog::open(&unregistered, "zed").is_err());
+    fs::remove_dir_all(root).unwrap();
+}

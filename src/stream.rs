@@ -134,6 +134,7 @@ impl Stream {
 }
 
 pub struct Streams {
+    agent: Option<crate::agent_log::AgentLog>,
     legacy_cwd: Option<String>,
     root: PathBuf,
     name: String,
@@ -144,12 +145,19 @@ pub struct Streams {
 impl Streams {
     pub fn new(root: &Path, name: &str) -> Self {
         Self {
+            agent: None,
             legacy_cwd: None,
             root: root.into(),
             name: name.into(),
             pending: HashMap::new(),
             logs: HashMap::new(),
         }
+    }
+    /// Also record every turn in a registered agent's shared stream, which
+    /// Kota's web UI reads and writes too.
+    pub fn with_agent(mut self, agent: crate::agent_log::AgentLog) -> Self {
+        self.agent = Some(agent);
+        self
     }
     pub fn with_legacy_cwd(mut self, cwd: &str) -> Self {
         self.legacy_cwd = Some(cwd.to_owned());
@@ -231,13 +239,23 @@ impl Streams {
             .filter_map(|b| b["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        log.begin(
+        // Shared stream first: if it fails, nothing is written anywhere.
+        if let Some(agent) = &mut self.agent {
+            agent.user(id, &req["id"], &text)?;
+        }
+        let log = self.logs.get_mut(id).unwrap();
+        if let Err(e) = log.begin(
             created,
             &format!(
                 "\n## User\n\n<!-- prompt-bytes {} -->\n{text}\n\n## Assistant\n\n",
                 text.len()
             ),
-        )?;
+        ) {
+            if let Some(agent) = &mut self.agent {
+                agent.finish(&req["id"], &Value::Null)?;
+            }
+            return Err(e);
+        }
         log.active = Some(req["id"].clone());
         Ok(())
     }
@@ -257,7 +275,13 @@ impl Streams {
             let call = u["toolCallId"].as_str().unwrap_or_default();
             match u["sessionUpdate"].as_str() {
                 Some("agent_message_chunk") if u["content"]["type"] == "text" => {
-                    log.append(u["content"]["text"].as_str().unwrap_or_default(), false)?
+                    let chunk = u["content"]["text"].as_str().unwrap_or_default();
+                    log.append(chunk, false)?;
+                    if let Some(agent) = &mut self.agent
+                        && let Some(id) = &log.active
+                    {
+                        agent.text(id, chunk);
+                    }
                 }
                 Some("tool_call")
                     if matches!(
@@ -320,6 +344,9 @@ impl Streams {
             log.file.unlock()?;
             log.active = None;
             log.tools.clear();
+            if let Some(agent) = &mut self.agent {
+                agent.finish(&msg["id"], msg)?;
+            }
         }
         Ok(())
     }

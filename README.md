@@ -129,6 +129,13 @@ a project. Multiple windows can open an idle conversation. Each turn
 locks the stream until the final receipt. If another window has added
 messages, reopen the thread before sending to refresh its history.
 
+Set `KODAMA_AGENT_DIR` as well to a registered Kota agent's folder
+(`agents/<name>/`, containing `agent.md`) to also record each turn in that
+agent's shared stream: `events.jsonl`, one JSON object per line, and a
+readable `stream.md`. Kota's web UI writes the same files, so every client of
+the agent shares one history. A reader's cursor is the number of complete
+lines it has read.
+
 Loading replays visible messages and recorded action receipts before the
 ACP response. The model receives up to 48 KiB of recent dialogue. Reopen
 files before editing them again. Loading never runs archived code or

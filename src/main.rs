@@ -145,7 +145,7 @@ fn run_acp(args: &[String]) -> Result<(), String> {
 
     let stdin = BufReader::new(io::stdin());
     let stdout = io::stdout();
-    let history = std::env::var_os("KODAMA_STREAM_DIR")
+    let mut history = std::env::var_os("KODAMA_STREAM_DIR")
         .filter(|p| !p.is_empty())
         .map(|p| {
             kodama::stream::Streams::new(
@@ -153,6 +153,17 @@ fn run_acp(args: &[String]) -> Result<(), String> {
                 if echo_only { "Kodama Echo" } else { "Kodama" },
             )
         });
+    // A registered Kota agent's folder: its turns also go to the agent's
+    // shared stream, so Kota's web UI sees them and they see web turns.
+    if let Some(dir) = std::env::var_os("KODAMA_AGENT_DIR").filter(|p| !p.is_empty()) {
+        let agent = kodama::agent_log::AgentLog::open(std::path::Path::new(&dir), "zed")
+            .map_err(|e| format!("KODAMA_AGENT_DIR: {e}"))?;
+        history = Some(
+            history
+                .ok_or("KODAMA_AGENT_DIR needs KODAMA_STREAM_DIR")?
+                .with_agent(agent),
+        );
+    }
     acp::serve_with_history(stdin, stdout, client, echo_only, |p, _| Ok(p), history)
         .map_err(|e| format!("ACP I/O error: {e}"))
 }
