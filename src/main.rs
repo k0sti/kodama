@@ -164,6 +164,6 @@ fn run_acp(args: &[String]) -> Result<(), String> {
                 .with_agent(agent),
         );
     }
-    acp::serve_with_history(stdin, stdout, client, echo_only, |p, _| Ok(p), history)
+    acp::serve_with_mcp(stdin, stdout, client, echo_only, |p, _| Ok(p), history)
         .map_err(|e| format!("ACP I/O error: {e}"))
 }

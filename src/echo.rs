@@ -440,8 +440,12 @@ pub(crate) fn execute(
 
     let tools = workspace.as_ref().and_then(|s| s.lock().unwrap().tools());
     let prelude = koto.prelude().clone();
-    if let Err(problem) = check::check(script, |name| prelude.get(name).is_some(), tools.as_deref())
-    {
+    if let Err(problem) = check::check(
+        script,
+        |name| prelude.get(name).is_some(),
+        tools.as_deref(),
+        &cfg.cancelled,
+    ) {
         return EchoOutcome {
             stdout: String::new(),
             return_value: None,
@@ -611,7 +615,7 @@ fn register_call(prelude: &KMap, env: BuiltinEnv, tools: Arc<crate::tools::Tools
             return Err("call inputs exceed 32 KiB".into());
         }
         let action = tools
-            .prepare(path, &args)
+            .prepare(path, &args, &env.cancelled)
             .map_err(koto::runtime::Error::from)?;
         let id = env.next_call_id();
         // Inputs and results can be private, so activity shows only the path.
@@ -623,9 +627,16 @@ fn register_call(prelude: &KMap, env: BuiltinEnv, tools: Arc<crate::tools::Tools
             path: None,
             raw_input: json!({"tool":path.as_str()}),
         });
-        // Noted first, because a failed or timed out call may still have acted.
-        env.effects.push(format!("called {path}"));
-        let result = action(&env.cancelled);
+        let ask = crate::tools::Ask {
+            call_id: &id,
+            path,
+            input: &args,
+        };
+        let result = action.approve(&ask, &env.cancelled).and_then(|()| {
+            // Noted first, because a failed or timed out call may still have acted.
+            env.effects.push(format!("called {path}"));
+            action.run(&args, &env.cancelled)
+        });
         (env.on_tool)(ToolEvent::Finish {
             id,
             ok: result.is_ok(),
@@ -812,7 +823,7 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                             path: Some(arg.into()),
                             raw_input: json!({"path":arg}),
                         });
-                        let node = tools.as_ref().and_then(|tools| tools.open(arg));
+                        let node = tools.as_ref().and_then(|tools| tools.open(arg, &env.cancelled));
                         let is_file = node.is_none();
                         let loaded = match node {
                             Some(text) => text.map(|text| Selection { text, snapshot: None }),

@@ -288,6 +288,7 @@ impl Streams {
                         u["name"].as_str(),
                         Some(
                             "send"
+                                | "call"
                                 | "reply"
                                 | "batch"
                                 | "edit"

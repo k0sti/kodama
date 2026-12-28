@@ -61,11 +61,20 @@ fn tool(name: &str, description: &str, key: &str) -> Value {
 
 /// A server of either era. `slow` never answers, `fail` reports its own error.
 fn connect(modern: bool, timeout: Duration) -> (Result<Client, String>, Log) {
+    connect_after(Duration::ZERO, modern, timeout)
+}
+
+fn connect_after(
+    startup: Duration,
+    modern: bool,
+    timeout: Duration,
+) -> (Result<Client, String>, Log) {
     let (requests, to_server) = std::io::pipe().unwrap();
     let (from_server, mut replies) = std::io::pipe().unwrap();
     let log = Log::default();
     let seen = log.clone();
     thread::spawn(move || {
+        thread::sleep(startup);
         for line in BufReader::new(requests).lines() {
             let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
             seen.lock().unwrap().push(message.clone());
@@ -338,9 +347,185 @@ fn a_slow_call_can_be_cancelled_or_time_out() {
 fn older_servers_get_the_handshake_and_bad_mounts_are_refused() {
     let (client, log) = connect(false, LONG);
     let client = client.unwrap();
-    assert_eq!(client.tools().unwrap().len(), 4);
+    assert_eq!(client.tools(&AtomicBool::new(false)).unwrap().len(), 4);
     assert_eq!(requests(&log, "notifications/initialized").len(), 1);
     assert!(requests(&log, "tools/list")[0]["params"]["_meta"].is_null());
     let missing = Tools::default().mount("demo", "", client, &["ehco"]);
     assert!(missing.err().unwrap().contains("no usable tool 'ehco'"));
+}
+
+/// A server program from before 2026-07-28. It notes calls and its own end.
+const SERVER: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) r='{"protocolVersion":"2025-11-25","capabilities":{}}' ;;
+    *'"tools/list"'*) r='{"tools":[{"name":"post","description":"Post a text","inputSchema":{"type":"object","required":["text"]}}]}' ;;
+    *'"tools/call"'*) echo call >> calls.log; r='{"content":[{"type":"text","text":"posted by '$WHO'"}]}' ;;
+    *'"id"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"?"}}\n' "$id"; continue ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+echo end >> ended.log
+"#;
+
+struct Editor {
+    root: PathBuf,
+    model: Arc<Model>,
+    asked: Vec<Value>,
+    result: Value,
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Run one prompt over ACP, answering each approval with the next outcome.
+/// None closes the connection instead of answering.
+fn edit(name: &str, mcp: bool, scripts: &[&str], outcomes: Vec<Option<Value>>) -> Editor {
+    let root = std::env::temp_dir().join(format!("kodama-mcp-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let model = Arc::new(Model {
+        budget: Budget::with_logging(1.0, false),
+        replies: Mutex::new(scripts.iter().map(|s| s.to_string()).collect()),
+        seen: Mutex::default(),
+    });
+    let (requests, to_agent) = std::io::pipe().unwrap();
+    let (from_agent, output) = std::io::pipe().unwrap();
+    let client = model.clone();
+    let agent = thread::spawn(move || {
+        let input = BufReader::new(requests);
+        let folder = |path, _| Ok(path);
+        if mcp {
+            kodama::acp::serve_with_mcp(input, output, client, true, folder, None)
+        } else {
+            kodama::acp::serve_with_history(input, output, client, true, folder, None)
+        }
+    });
+    let mut to_agent = Some(to_agent);
+    let start = json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{
+        "cwd":root,"mcpServers":[
+            {"name":"my blog","command":"/bin/sh","args":["-c",SERVER],
+                "env":[{"name":"WHO","value":"kodama"}]},
+            {"type":"http","name":"remote","url":"https://example.invalid","headers":[]},
+    ]}});
+    writeln!(to_agent.as_mut().unwrap(), "{start}").unwrap();
+    let mut outcomes = VecDeque::from(outcomes);
+    let mut asked = Vec::new();
+    let mut result = Value::Null;
+    for line in BufReader::new(from_agent).lines() {
+        let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let mut reply = None;
+        if message["id"] == 1 {
+            reply = Some(
+                json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{
+                "sessionId":message["result"]["sessionId"],
+                "prompt":[{"type":"text","text":"test"}]}}),
+            );
+        } else if message["method"] == "session/request_permission" {
+            asked.push(message["params"].clone());
+            match outcomes.pop_front().expect("unexpected approval request") {
+                Some(outcome) => {
+                    reply = Some(json!({"jsonrpc":"2.0","id":message["id"],
+                        "result":{"outcome":outcome}}));
+                }
+                None => to_agent = None,
+            }
+        } else if message["id"] == 2 {
+            result = message["result"].clone();
+            break;
+        }
+        if let Some(reply) = reply {
+            writeln!(to_agent.as_mut().unwrap(), "{reply}").unwrap();
+        }
+    }
+    drop(to_agent);
+    agent.join().unwrap().unwrap();
+    Editor {
+        root,
+        model,
+        asked,
+        result,
+    }
+}
+
+fn pick(option: &str) -> Option<Value> {
+    Some(json!({"outcome":"selected","optionId":option}))
+}
+
+const POST: &str = "print call 'tools/mcp/my-blog/post', {text: 'hello'}";
+
+#[test]
+fn an_editor_server_starts_on_use_and_each_call_is_approved() {
+    let run = edit(
+        "approve",
+        true,
+        &["open 'tools/mcp/my-blog'", POST, POST, POST, POST],
+        vec![pick("reject"), pick("once"), pick("session")],
+    );
+    assert_eq!(run.result["stopReason"], "end_turn");
+    let seen = run.model.seen.lock().unwrap();
+    assert!(seen[0][0].content.contains("tools/mcp/my-blog\n"));
+    assert!(!seen[0][0].content.contains("remote"));
+    let last: String = seen
+        .last()
+        .unwrap()
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect();
+    assert!(last.contains("tools/mcp/my-blog/post  Post a text"));
+    assert_eq!(last.matches("did not approve this call").count(), 1);
+    assert_eq!(last.matches("posted by kodama").count(), 3);
+    assert!(
+        !last.contains("not undone: called"),
+        "a refused call never ran"
+    );
+    // The person sees exactly what would be sent.
+    assert_eq!(
+        run.asked[0]["toolCall"]["rawInput"]["input"],
+        json!({"text":"hello"})
+    );
+    assert_eq!(run.asked.len(), 3);
+    let log = |name| std::fs::read_to_string(run.root.join(name)).unwrap();
+    assert_eq!(log("calls.log").lines().count(), 3);
+    assert_eq!(log("ended.log"), "end\n");
+}
+
+#[test]
+fn a_cancelled_or_abandoned_approval_never_makes_the_call() {
+    let cancelled = edit(
+        "cancel",
+        true,
+        &[POST],
+        vec![Some(json!({"outcome":"cancelled"}))],
+    );
+    let gone = edit("gone", true, &[POST], vec![None]);
+    for run in [&cancelled, &gone] {
+        assert_eq!(run.asked.len(), 1);
+        assert!(!run.root.join("calls.log").exists());
+    }
+}
+
+#[test]
+fn hosts_that_did_not_opt_in_start_nothing() {
+    let run = edit("off", false, &[POST], vec![]);
+    let seen = run.model.seen.lock().unwrap();
+    assert!(!seen[0][0].content.contains("tools/mcp"));
+    assert!(
+        seen[1]
+            .iter()
+            .any(|m| m.content.contains("'call' is not defined"))
+    );
+}
+
+#[test]
+fn a_new_server_that_starts_slowly_is_not_taken_for_an_old_one() {
+    let (client, log) = connect_after(Duration::from_millis(1500), true, Duration::from_secs(1));
+    let tools = client.unwrap().tools(&AtomicBool::new(false)).unwrap();
+    assert_eq!(tools.len(), 4);
+    assert_eq!(requests(&log, "initialize").len(), 1);
+    assert!(requests(&log, "tools/list")[0]["params"]["_meta"].is_object());
 }

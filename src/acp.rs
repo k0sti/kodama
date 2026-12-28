@@ -1,11 +1,12 @@
 mod activity;
 use activity::Activity;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,9 +14,13 @@ use serde_json::{Value, json};
 use crate::VERSION;
 use crate::agent::{AgentSession, LoopEvent, LoopSink};
 use crate::echo::ToolEvent;
+use crate::mcp::Launch;
 use crate::together::ChatClient;
+use crate::tools::{Ask, Tools};
 
 pub const ACP_PROTOCOL_VERSION: u16 = 1;
+/// Ends before the script time limit, so an approved call can still run.
+const APPROVAL_WAIT: Duration = Duration::from_secs(110);
 
 #[derive(Deserialize)]
 struct JsonRpcIncoming {
@@ -38,6 +43,8 @@ struct InitializeParams {
 #[derive(Deserialize)]
 struct NewSessionParams {
     cwd: String,
+    #[serde(default, rename = "mcpServers")]
+    mcp_servers: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -63,7 +70,11 @@ struct JsonRpcWriter {
     notices: bool,
     history: Option<Arc<Mutex<crate::stream::Streams>>>,
     out: Arc<Mutex<Box<dyn Write + Send>>>,
+    asks: Asks,
 }
+
+/// Questions waiting for the client. None once it has gone.
+type Asks = Arc<Mutex<Option<HashMap<String, mpsc::Sender<Value>>>>>;
 
 impl JsonRpcWriter {
     fn new<W: Write + Send + 'static>(writer: W) -> Self {
@@ -71,7 +82,121 @@ impl JsonRpcWriter {
             notices: false,
             history: None,
             out: Arc::new(Mutex::new(Box::new(writer))),
+            asks: Arc::new(Mutex::new(Some(HashMap::new()))),
         }
+    }
+
+    /// Hand a client's answer to the turn that asked. Late answers are ignored.
+    fn answer(&self, message: Value) {
+        let waiting = message["id"]
+            .as_str()
+            .and_then(|id| self.asks.lock().unwrap().as_mut()?.remove(id));
+        if let Some(sender) = waiting {
+            let _ = sender.send(message);
+        }
+    }
+
+    /// Ask the person about one call. Returns whether to stop asking.
+    fn permission(
+        &self,
+        session_id: &str,
+        ask: &Ask,
+        cancelled: &AtomicBool,
+    ) -> Result<bool, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = format!("kodama-ask-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let (sender, answer) = mpsc::channel();
+        self.asks
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or("nobody is connected to approve this call")?
+            .insert(id.clone(), sender);
+        let input = serde_json::to_string_pretty(ask.input).unwrap_or_default();
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": ask.call_id,
+                    "title": format!("call {}", ask.path),
+                    "kind": "other",
+                    "status": "pending",
+                    "rawInput": {"tool": ask.path, "input": ask.input},
+                    "content": [{"type":"content","content":{"type":"text","text":input}}],
+                },
+                "options": [
+                    {"optionId":"once","name":"Allow once","kind":"allow_once"},
+                    {"optionId":"session","name":"Allow this tool for this session","kind":"allow_always"},
+                    {"optionId":"reject","name":"Reject","kind":"reject_once"},
+                ],
+            }
+        }));
+        let started = Instant::now();
+        let reply = loop {
+            match answer.recv_timeout(Duration::from_millis(20)) {
+                Ok(reply) => break Ok(reply),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err("nobody is connected to approve this call");
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if cancelled.load(Ordering::SeqCst) => {
+                    break Err("cancelled");
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= APPROVAL_WAIT => {
+                    break Err("nobody approved this call in time, and it was not made");
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
+        if let Some(asks) = self.asks.lock().unwrap().as_mut() {
+            asks.remove(&id);
+        }
+        let reply = reply?;
+        let outcome = &reply["result"]["outcome"];
+        match (outcome["outcome"].as_str(), outcome["optionId"].as_str()) {
+            (Some("selected"), Some("once")) => Ok(false),
+            (Some("selected"), Some("session")) => Ok(true),
+            _ => Err("the person did not approve this call, and it was not made".into()),
+        }
+    }
+
+    /// Servers the client configured for this session. Each call needs approval.
+    fn tools(&self, session_id: &str, servers: &[Value], cwd: &std::path::Path) -> Tools {
+        let writer = self.clone();
+        let session = session_id.to_string();
+        let approved = Mutex::new(HashSet::new());
+        let approve: crate::tools::Approve = Arc::new(move |ask, cancelled| {
+            if approved.lock().unwrap().contains(ask.path) {
+                return Ok(());
+            }
+            if writer.permission(&session, ask, cancelled)? {
+                approved.lock().unwrap().insert(ask.path.to_string());
+            }
+            Ok(())
+        });
+        let mut tools = Tools::default();
+        for server in servers {
+            let name = server["name"].as_str().unwrap_or_default();
+            let Some(command) = server["command"].as_str() else {
+                eprintln!("[kodama] MCP server '{name}' skipped: only stdio is supported");
+                continue;
+            };
+            let list = |key: &str| server[key].as_array().into_iter().flatten();
+            let launch = Launch {
+                command: command.into(),
+                args: list("args")
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect(),
+                env: list("env")
+                    .filter_map(|v| Some((v["name"].as_str()?.into(), v["value"].as_str()?.into())))
+                    .collect(),
+                cwd: cwd.into(),
+            };
+            tools = tools.launch(name, launch, approve.clone());
+        }
+        tools
     }
 
     fn send(&self, msg: &Value) {
@@ -158,6 +283,31 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
     workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
     history: Option<crate::stream::Streams>,
 ) -> std::io::Result<()> {
+    serve_sessions(reader, writer, client, echo_only, workspace, history, false)
+}
+
+/// Also start the MCP servers the client configures, with Kodama's own access
+/// to the machine. Use this only when the client is trusted to run programs.
+pub fn serve_with_mcp<R: BufRead, W: Write + Send + 'static>(
+    reader: R,
+    writer: W,
+    client: Arc<dyn ChatClient>,
+    echo_only: bool,
+    workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
+    history: Option<crate::stream::Streams>,
+) -> std::io::Result<()> {
+    serve_sessions(reader, writer, client, echo_only, workspace, history, true)
+}
+
+fn serve_sessions<R: BufRead, W: Write + Send + 'static>(
+    reader: R,
+    writer: W,
+    client: Arc<dyn ChatClient>,
+    echo_only: bool,
+    workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
+    history: Option<crate::stream::Streams>,
+    mcp: bool,
+) -> std::io::Result<()> {
     let limits = if echo_only {
         std::env::var_os("KODAMA_CONTEXT_TOKENS").map(|raw|{
             let invalid=||std::io::Error::new(std::io::ErrorKind::InvalidInput,
@@ -186,7 +336,15 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
             continue;
         }
 
-        let req: JsonRpcIncoming = match serde_json::from_str(trimmed) {
+        let message = serde_json::from_str::<Value>(trimmed);
+        if let Ok(message) = &message
+            && message["method"].is_null()
+            && (!message["result"].is_null() || !message["error"].is_null())
+        {
+            writer.answer(message.clone());
+            continue;
+        }
+        let req: JsonRpcIncoming = match message.and_then(serde_json::from_value) {
             Ok(msg) => msg,
             Err(err) => {
                 writer.send_error(Value::Null, -32700, format!("parse error: {err}"));
@@ -312,13 +470,24 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
                         let existing = sessions.lock().unwrap().get(&session_id).cloned();
                         if loading && let Some(slot) = existing {
                             if changed {
-                                slot.agent.lock().unwrap().refresh(&turns);
+                                // Waiting here would also hold back cancel and approvals.
+                                let Ok(mut agent) = slot.agent.try_lock() else {
+                                    writer.send_error(id, -32000, "session has an active turn");
+                                    continue;
+                                };
+                                agent.refresh(&turns);
                             }
                             replay(id);
                             continue;
                         }
 
                         let mut agent = AgentSession::new(cwd.clone(), client.clone());
+                        if mcp {
+                            let tools = writer.tools(&session_id, &params.mcp_servers, &cwd);
+                            if !tools.is_empty() {
+                                agent = agent.with_tools(Arc::new(tools));
+                            }
+                        }
                         if let Some((trigger, target)) = limits {
                             agent = agent
                                 .with_context_budget(trigger, target)
@@ -481,6 +650,8 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
         }
     }
 
+    // The client is gone. Release turns that wait for its answer.
+    *writer.asks.lock().unwrap() = None;
     for worker in workers {
         let _ = worker.join();
     }

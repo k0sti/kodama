@@ -9,7 +9,7 @@ See [ROADMAP.md](ROADMAP.md) for the remaining milestones.
 Agents and people can share a file tree while keeping separate views.
 Each agent chooses which nodes to open, pin and close. The diagram shows
 the intended architecture. Echo sessions now fade older file selections when
-rebuilding. Hosts can mount [MCP tools](#mcp-tools) through the library.
+rebuilding. [MCP tools](#mcp-tools) come from the editor or the host.
 
 ```mermaid
 flowchart LR
@@ -226,9 +226,18 @@ whole script succeeds. Use `batch` for edits that belong together.
 
 ## MCP tools
 
-A host can mount [MCP](https://modelcontextprotocol.io) servers and
-choose which of their tools the agent may use. The CLI has no option for
-this yet. The host starts the server process and sandboxes it.
+`kodama acp` offers the agent the stdio [MCP](https://modelcontextprotocol.io)
+servers that the editor sends in `session/new` or `session/load`. A server
+starts when the agent first looks at it and stops with Kodama. It runs with
+Kodama's own access to the machine, outside Echo's workspace limits.
+
+Every call asks for permission in the editor and shows the exact input.
+You can allow it once, allow that tool for the session, or reject it. No
+answer within 110 seconds counts as a rejection. HTTP servers are skipped.
+
+Embedders get this with `acp::serve_with_mcp`. The other `serve` functions
+ignore the client's servers. A host can also mount a running server and
+allow named tools without asking:
 
 ```rust,ignore
 let client = mcp::Client::connect(stdout, stdin, Duration::from_secs(60))?;

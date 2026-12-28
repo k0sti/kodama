@@ -3,12 +3,13 @@
 //! script, and tool paths written as plain strings. The rest fails at run time.
 use crate::tools::Tools;
 use koto::parser::{Ast, AstIndex, ChainNode, Node, Parser, StringContents};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::atomic::AtomicBool};
 
 pub(super) fn check(
     script: &str,
     defined: impl Fn(&str) -> bool,
     tools: Option<&Tools>,
+    cancelled: &AtomicBool,
 ) -> Result<(), String> {
     // Koto reports syntax faults itself, also before anything runs.
     let Ok(ast) = Parser::parse(script) else {
@@ -48,7 +49,7 @@ pub(super) fn check(
         } else if name == "call"
             && let Some(tools) = tools
             && let Some(path) = first.and_then(|arg| literal(&ast, *arg))
-            && let Err(problem) = tools.allowed(path)
+            && let Err(problem) = tools.allowed(path, cancelled)
         {
             problem
         } else {
