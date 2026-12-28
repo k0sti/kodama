@@ -326,6 +326,19 @@ impl Tools {
                 return Err(format!("{path} needs '{key}', open it to see its input"));
             }
         }
+        // Many servers ignore a name they don't know and act on something else.
+        let extra = &tool.schema["additionalProperties"];
+        if let (Some(names), Some(input)) =
+            (tool.schema["properties"].as_object(), input.as_object())
+            && (extra.is_null() || extra == false)
+            && let Some(key) = input.keys().find(|key| !names.contains_key(*key))
+        {
+            let names: Vec<_> = names.keys().map(String::as_str).collect();
+            return Err(format!(
+                "{path} has no input '{key}', it takes {}",
+                names.join(", ")
+            ));
+        }
         Ok(Call {
             server: server.name.clone(),
             tool: tool.name.clone(),

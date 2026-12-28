@@ -56,7 +56,8 @@ type Log = Arc<Mutex<Vec<Value>>>;
 
 fn tool(name: &str, description: &str, key: &str) -> Value {
     json!({"name":name,"description":description,"inputSchema":{
-        "type":"object","properties":{key:{"type":"string"}},"required":[key]}})
+        "type":"object","properties":{key:{"type":"string"}},"required":[key],
+        "additionalProperties":true}})
 }
 
 /// A server of either era. `slow` never answers, `fail` reports its own error.
@@ -549,7 +550,7 @@ impl kodama::tools::Host for FakeHost {
         Ok(vec![kodama::mcp::Tool {
             name: "read_note".into(),
             description: "Read a note".into(),
-            schema: json!({"required":["path"]}),
+            schema: json!({"required":["path"],"properties":{"path":{},"limit":{}}}),
             read_only: true,
         }])
     }
@@ -657,4 +658,13 @@ fn a_host_that_cannot_list_tools_only_stops_scripts_that_use_them() {
     let (model, seen) = hosted(down(), &["run 'make'\nkota.read_note {path: 'a.md'}"]);
     assert_eq!(seen.len(), 0);
     assert!(sent(&model).contains("nobody home"));
+}
+
+#[test]
+fn an_input_name_the_tool_does_not_have_is_refused() {
+    let script = "kota.read_note {path: 'a.md', folder: 'x'}";
+    let (model, seen) = hosted(FakeHost::default(), &[script]);
+    assert_eq!(seen.len(), 0);
+    let text = sent(&model);
+    assert!(text.contains("has no input 'folder', it takes"), "{text}");
 }
