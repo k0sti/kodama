@@ -70,6 +70,8 @@ pub struct Tool {
     pub name: String,
     pub description: String,
     pub schema: Value,
+    /// The server says the tool changes nothing.
+    pub read_only: bool,
 }
 
 enum Probe {
@@ -157,7 +159,8 @@ impl Client {
         Ok(client)
     }
 
-    pub(crate) fn is_open(&self) -> bool {
+    /// Whether the server still answers. A stopped one has to be launched again.
+    pub fn is_open(&self) -> bool {
         self.pending.lock().unwrap().is_some()
     }
 
@@ -233,6 +236,7 @@ impl Client {
                     name: tool["name"].as_str().ok_or("MCP tool has no name")?.into(),
                     description: tool["description"].as_str().unwrap_or("").into(),
                     schema: tool["inputSchema"].clone(),
+                    read_only: tool["annotations"]["readOnlyHint"] == true,
                 });
             }
             match page["nextCursor"].as_str() {

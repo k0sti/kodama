@@ -254,6 +254,21 @@ have acted. Activity events show the tool path and leave out inputs and
 results. Kodama speaks MCP 2026-07-28 and falls back to the `initialize`
 handshake for older servers. It supports text results only.
 
+## Acting outside a sandbox
+
+A host that sandboxes Kodama can still let it act on the machine. It
+implements `tools::Host` and serves with `acp::serve_with_host`:
+
+```text
+r = run 'cargo test', '/srv/app'        # r.ok, r.status, r.stdout, r.stderr
+kota.read_note {path: 'notes/a.md'}     # a tool set the host offers
+```
+
+Each action goes to the host, which decides on it, records it and performs
+it. The agent's own process holds no credentials and makes no decision. A
+script gets up to 15 minutes instead of 3, so a build can finish. Turns that
+only relay another agent's message get neither `run` nor tool sets.
+
 ## Live activity in Echo turns
 
 Start a checklist with `plan 1, 'Inspect', 'Edit', 'Verify'`. Advance it

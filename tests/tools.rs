@@ -529,3 +529,132 @@ fn a_new_server_that_starts_slowly_is_not_taken_for_an_old_one() {
     assert_eq!(requests(&log, "initialize").len(), 1);
     assert!(requests(&log, "tools/list")[0]["params"]["_meta"].is_object());
 }
+
+/// A host that records what it is asked, and refuses one command.
+#[derive(Default)]
+struct FakeHost {
+    seen: Log,
+    down: bool,
+}
+
+impl kodama::tools::Host for FakeHost {
+    fn servers(&self) -> Vec<(String, String)> {
+        vec![("kota".into(), "Notes and messages".into())]
+    }
+    fn tools(&self, server: &str, _: &AtomicBool) -> Result<Vec<kodama::mcp::Tool>, String> {
+        assert_eq!(server, "kota");
+        if self.down {
+            return Err("nobody home".into());
+        }
+        Ok(vec![kodama::mcp::Tool {
+            name: "read_note".into(),
+            description: "Read a note".into(),
+            schema: json!({"required":["path"]}),
+            read_only: true,
+        }])
+    }
+    fn call(
+        &self,
+        id: &str,
+        server: &str,
+        tool: &str,
+        input: &Value,
+        _: &AtomicBool,
+    ) -> Result<String, String> {
+        let entry = json!([id, server, tool, input]);
+        self.seen.lock().unwrap().push(entry);
+        Ok("note text".into())
+    }
+    fn run(
+        &self,
+        id: &str,
+        command: &str,
+        folder: Option<&str>,
+        _: &AtomicBool,
+    ) -> Result<kodama::tools::RunResult, String> {
+        let entry = json!([id, command, folder]);
+        self.seen.lock().unwrap().push(entry);
+        if command == "secret" {
+            return Err("blocked by the person's settings".into());
+        }
+        Ok(kodama::tools::RunResult {
+            ok: false,
+            status: 3,
+            stdout: "out".into(),
+            stderr: "err".into(),
+        })
+    }
+}
+
+fn hosted(host: FakeHost, scripts: &[&str]) -> (Arc<Model>, Vec<Value>) {
+    let seen = host.seen.clone();
+    let model = Arc::new(Model {
+        budget: Budget::with_logging(1.0, false),
+        replies: Mutex::new(scripts.iter().map(|s| s.to_string()).collect()),
+        seen: Mutex::default(),
+    });
+    AgentSession::new(std::env::temp_dir(), model.clone())
+        .with_tools(Arc::new(Tools::default().with_host(Arc::new(host))))
+        .echo_only()
+        .run_turn("test", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+        .unwrap();
+    let seen = seen.lock().unwrap().clone();
+    (model, seen)
+}
+
+/// Everything the model was sent, for checks on wording.
+fn sent(model: &Model) -> String {
+    let seen = model.seen.lock().unwrap();
+    let last = seen.last().unwrap().iter();
+    last.map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn host_commands_and_named_tools_reach_the_host() {
+    let (model, seen) = hosted(
+        FakeHost::default(),
+        &[
+            "r = run 'make', '/srv'\nprint r.status, r.stdout, r.stderr\nprint (kota.read_note {path: 'a.md'})",
+            "run 'secret'",
+        ],
+    );
+    assert_eq!(
+        seen,
+        [
+            json!(["echo-1", "make", "/srv"]),
+            json!(["echo-2", "kota", "read_note", {"path":"a.md"}]),
+            json!(["echo-3", "secret", null]),
+        ]
+    );
+    let text = sent(&model);
+    assert!(
+        text.contains("(3, 'out', 'err')") || text.contains("3, out, err"),
+        "{text}"
+    );
+    assert!(text.contains("note text") && text.contains("blocked by the person's settings"));
+}
+
+#[test]
+fn an_unknown_named_tool_stops_the_script_before_it_acts() {
+    let (model, seen) = hosted(
+        FakeHost::default(),
+        &["run 'make'\nkota.delete_everything {}"],
+    );
+    assert_eq!(seen, Vec::<Value>::new());
+    assert!(sent(&model).contains("Line 2: 'kota.delete_everything' is not defined"));
+}
+
+#[test]
+fn a_host_that_cannot_list_tools_only_stops_scripts_that_use_them() {
+    let down = || FakeHost {
+        down: true,
+        ..Default::default()
+    };
+    let (_, seen) = hosted(down(), &["x = 'see kota.example'\nrun 'make'"]);
+    assert_eq!(seen.len(), 1);
+    let (model, seen) = hosted(down(), &["run 'make'\nkota.read_note {path: 'a.md'}"]);
+    assert_eq!(seen.len(), 0);
+    assert!(sent(&model).contains("nobody home"));
+}

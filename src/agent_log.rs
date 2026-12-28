@@ -11,7 +11,8 @@
 //!
 //! Event lines: `{"at":ms,"turn":id,"source":"zed","kind":"user","text":…}`
 //! and `{…,"kind":"assistant","text":…,"status":"done"|"cancelled"|"error",
-//! "stopReason":…,"costUsd":null}`. A reader's cursor is the number of
+//! "stopReason":…,"costUsd":null}`. A host that acts outside the sandbox adds
+//! `{…,"kind":"action","action":id,"state":…}` lines. A reader's cursor is the number of
 //! complete lines it has read. Each line is written with one append, so a
 //! line is never split by another writer. Only visible text is recorded, as
 //! in the per-thread Markdown stream.
@@ -147,6 +148,15 @@ impl AgentLog {
         }
     }
 
+    /// Something the agent did outside its sandbox, during request `id`. A
+    /// later line with the same `action` replaces an earlier one in a reader.
+    pub fn action(&self, id: &Value, detail: Value) -> io::Result<()> {
+        match self.turns.get(&id.to_string()) {
+            Some(turn) => self.event(&turn.turn, "action", detail),
+            None => Err(io::Error::other("no open turn for this action")),
+        }
+    }
+
     pub fn is_open(&self, id: &Value) -> bool {
         self.turns.contains_key(&id.to_string())
     }
@@ -223,6 +233,9 @@ mod tests {
         log.text(&json!(7), "lo");
         log.text(&json!(8), "ignored");
         assert!(log.is_open(&json!(7)));
+        log.action(&json!(7), json!({"action":"a1","state":"done"}))
+            .unwrap();
+        assert!(log.action(&json!(8), json!({})).is_err());
         log.finish(&json!(7), &json!({"result":{"stopReason":"end_turn"}}))
             .unwrap();
         assert!(!log.is_open(&json!(7)));
@@ -237,7 +250,9 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[2]["kind"], "action");
+        assert_eq!(lines[2]["turn"], "s1:7");
         assert_eq!(lines[0]["source"], "web");
         assert_eq!(
             (
@@ -249,10 +264,10 @@ mod tests {
             (&json!("user"), &json!("hi"), &json!("s1:7"), &json!("zed"))
         );
         assert_eq!(
-            (&lines[2]["text"], &lines[2]["status"]),
+            (&lines[3]["text"], &lines[3]["status"]),
             (&json!("hello"), &json!("done"))
         );
-        assert_eq!(lines[4]["status"], "error");
+        assert_eq!(lines[5]["status"], "error");
         assert!(!text.contains("secret") && !text.contains("ignored"));
         let stream = fs::read_to_string(dir.join("stream.md")).unwrap();
         assert!(

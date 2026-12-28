@@ -259,6 +259,16 @@ impl Streams {
         log.active = Some(req["id"].clone());
         Ok(())
     }
+    /// Record an action outside the sandbox in the registered agent's stream,
+    /// if this host serves one.
+    pub fn action(&mut self, session: &str, detail: Value) -> io::Result<()> {
+        let active = self.logs.get(session).and_then(|log| log.active.clone());
+        match (&self.agent, active) {
+            (Some(agent), Some(id)) => agent.action(&id, detail),
+            (None, _) => Ok(()),
+            (_, None) => Err(io::Error::other("no open turn for this action")),
+        }
+    }
     /// Only record visible messages and short action receipts. No reasoning,
     /// raw tool inputs, file contents, or provider error payloads.
     pub fn receive(&mut self, msg: &Value) -> io::Result<()> {
@@ -289,6 +299,7 @@ impl Streams {
                         Some(
                             "send"
                                 | "call"
+                                | "run"
                                 | "reply"
                                 | "batch"
                                 | "edit"

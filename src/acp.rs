@@ -283,7 +283,10 @@ pub fn serve_with_history<R: BufRead, W: Write + Send + 'static>(
     workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
     history: Option<crate::stream::Streams>,
 ) -> std::io::Result<()> {
-    serve_sessions(reader, writer, client, echo_only, workspace, history, false)
+    let access = Access::None;
+    serve_sessions(
+        reader, writer, client, echo_only, workspace, history, access,
+    )
 }
 
 /// Also start the MCP servers the client configures, with Kodama's own access
@@ -296,7 +299,31 @@ pub fn serve_with_mcp<R: BufRead, W: Write + Send + 'static>(
     workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
     history: Option<crate::stream::Streams>,
 ) -> std::io::Result<()> {
-    serve_sessions(reader, writer, client, echo_only, workspace, history, true)
+    let access = Access::Client;
+    serve_sessions(
+        reader, writer, client, echo_only, workspace, history, access,
+    )
+}
+
+/// Give every session the commands and tools of a trusted host, which decides
+/// on each action itself. Servers named by the client are ignored.
+pub fn serve_with_host<R: BufRead, W: Write + Send + 'static>(
+    reader: R,
+    writer: W,
+    client: Arc<dyn ChatClient>,
+    echo_only: bool,
+    workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
+    host: Arc<dyn crate::tools::Host>,
+) -> std::io::Result<()> {
+    let access = Access::Host(host);
+    serve_sessions(reader, writer, client, echo_only, workspace, None, access)
+}
+
+/// Where a session's outside tools come from.
+enum Access {
+    None,
+    Client,
+    Host(Arc<dyn crate::tools::Host>),
 }
 
 fn serve_sessions<R: BufRead, W: Write + Send + 'static>(
@@ -306,7 +333,7 @@ fn serve_sessions<R: BufRead, W: Write + Send + 'static>(
     echo_only: bool,
     workspace: impl Fn(PathBuf, u64) -> std::io::Result<PathBuf>,
     history: Option<crate::stream::Streams>,
-    mcp: bool,
+    access: Access,
 ) -> std::io::Result<()> {
     let limits = if echo_only {
         std::env::var_os("KODAMA_CONTEXT_TOKENS").map(|raw|{
@@ -482,11 +509,13 @@ fn serve_sessions<R: BufRead, W: Write + Send + 'static>(
                         }
 
                         let mut agent = AgentSession::new(cwd.clone(), client.clone());
-                        if mcp {
-                            let tools = writer.tools(&session_id, &params.mcp_servers, &cwd);
-                            if !tools.is_empty() {
-                                agent = agent.with_tools(Arc::new(tools));
-                            }
+                        let tools = match &access {
+                            Access::None => Tools::default(),
+                            Access::Client => writer.tools(&session_id, &params.mcp_servers, &cwd),
+                            Access::Host(host) => Tools::default().with_host(host.clone()),
+                        };
+                        if !tools.is_empty() {
+                            agent = agent.with_tools(Arc::new(tools));
                         }
                         if let Some((trigger, target)) = limits {
                             agent = agent

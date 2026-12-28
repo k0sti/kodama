@@ -17,11 +17,14 @@ use koto::{Koto, KotoSettings, Ptr};
 use serde_json::{Value, json};
 
 use crate::together::{ChatClient, ChatError, ChatMessage};
+use crate::tools::RunResult;
 
 const MAX_READ_BYTES: usize = 32 * 1024;
 const MAX_CMD_OUTPUT_BYTES: usize = 16 * 1024;
 const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SCRIPT_LIMIT: Duration = Duration::from_secs(180);
+/// A host's command may be a long build, and may first wait for approval.
+const HOST_SCRIPT_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 pub type ToolSink = Arc<dyn Fn(ToolEvent) + Send + Sync>;
 
@@ -393,9 +396,16 @@ pub(crate) fn execute(
     let captured_stderr = Arc::new(Mutex::new(String::new()));
     let block_calls = Arc::new(AtomicU64::new(0));
 
+    let tools = workspace.as_ref().and_then(|s| s.lock().unwrap().tools());
+    let host = tools.as_ref().and_then(|tools| tools.host());
+
     let settings = KotoSettings {
         vm_settings: KotoVmSettings {
-            execution_limit: Some(DEFAULT_SCRIPT_LIMIT),
+            execution_limit: Some(if host.is_some() {
+                HOST_SCRIPT_LIMIT
+            } else {
+                DEFAULT_SCRIPT_LIMIT
+            }),
             stdout: make_ptr!(CaptureStream::new("echo_stdout", captured_stdout.clone())),
             stderr: make_ptr!(CaptureStream::new("echo_stderr", captured_stderr.clone())),
             ..KotoVmSettings::default()
@@ -430,29 +440,49 @@ pub(crate) fn execute(
         .workspace
         .as_ref()
         .is_some_and(|s| s.lock().unwrap().limited);
+    let refused = |problem: String| EchoOutcome {
+        stdout: String::new(),
+        return_value: None,
+        error: Some(problem),
+        cancelled: false,
+        tool_calls: 0,
+    };
+    let mut unavailable = String::new();
+    if let Some(tools) = &tools {
+        for (name, members) in tools.named(script, &cfg.cancelled) {
+            let set = KMap::new();
+            match members {
+                Ok(members) => {
+                    for member in members {
+                        register_named(&set, &env, tools, &name, &member);
+                    }
+                }
+                Err(problem) => unavailable.push_str(&format!(" {problem}.")),
+            }
+            koto.prelude().insert(name.as_str(), set);
+        }
+    }
     register_builtins(koto.prelude(), env, file);
     if limited {
         let prelude = koto.prelude();
         let mut builtins = prelude.data_mut();
-        builtins.shift_remove("run");
+        if host.is_none() {
+            builtins.shift_remove("run");
+        }
         builtins.shift_remove("ask");
     }
 
-    let tools = workspace.as_ref().and_then(|s| s.lock().unwrap().tools());
     let prelude = koto.prelude().clone();
     if let Err(problem) = check::check(
         script,
-        |name| prelude.get(name).is_some(),
+        |name, member| match (prelude.get(name), member) {
+            (Some(KValue::Map(set)), Some(member)) => set.get(member).is_some(),
+            (found, _) => found.is_some(),
+        },
         tools.as_deref(),
         &cfg.cancelled,
     ) {
-        return EchoOutcome {
-            stdout: String::new(),
-            return_value: None,
-            error: Some(problem),
-            cancelled: false,
-            tool_calls: 0,
-        };
+        return refused(problem + &unavailable);
     }
 
     let run_res = koto.compile_and_run(script);
@@ -611,46 +641,78 @@ fn register_call(prelude: &KMap, env: BuiltinEnv, tools: Arc<crate::tools::Tools
             [KValue::Str(path), args @ KValue::Map(_)] => (path, to_json(args, 0)?),
             _ => return Err("call expects a tool path and a map of inputs".into()),
         };
-        if args.to_string().len() > MAX_READ_BYTES {
-            return Err("call inputs exceed 32 KiB".into());
-        }
-        let action = tools
-            .prepare(path, &args, &env.cancelled)
-            .map_err(koto::runtime::Error::from)?;
-        let id = env.next_call_id();
-        // Inputs and results can be private, so activity shows only the path.
-        (env.on_tool)(ToolEvent::Start {
-            id: id.clone(),
-            name: "call".into(),
-            kind: ToolKind::Other,
-            title: format!("call {path}"),
-            path: None,
-            raw_input: json!({"tool":path.as_str()}),
-        });
-        let ask = crate::tools::Ask {
-            call_id: &id,
-            path,
-            input: &args,
-        };
-        let result = action.approve(&ask, &env.cancelled).and_then(|()| {
-            // Noted first, because a failed or timed out call may still have acted.
-            env.effects.push(format!("called {path}"));
-            action.run(&args, &env.cancelled)
-        });
-        (env.on_tool)(ToolEvent::Finish {
-            id,
-            ok: result.is_ok(),
-            output: match &result {
-                Ok(text) => format!("returned {} bytes", text.len()),
-                Err(_) => "failed".into(),
-            },
-            diff: None,
-        });
-        match result {
-            Ok(text) => Ok(KValue::Str(truncate_utf8(&text, MAX_READ_BYTES).into())),
-            Err(error) => Err(truncate_utf8(&error, MAX_READ_BYTES).into()),
-        }
+        perform(&env, &tools, path, &format!("call {path}"), args)
     });
+}
+
+/// The short form of `call`, as `name.tool {input}`.
+fn register_named(
+    set: &KMap,
+    env: &BuiltinEnv,
+    tools: &Arc<crate::tools::Tools>,
+    name: &str,
+    member: &str,
+) {
+    let (env, tools) = (env.clone(), tools.clone());
+    let title = format!("{name}.{member}");
+    let path = format!("tools/mcp/{name}/{member}");
+    set.add_fn(member, move |ctx| {
+        env.check_cancelled()?;
+        let args = match ctx.args() {
+            [] => json!({}),
+            [args @ KValue::Map(_)] => to_json(args, 0)?,
+            _ => return Err(format!("{title} expects a map of inputs").into()),
+        };
+        perform(&env, &tools, &path, &title, args)
+    });
+}
+
+fn perform(
+    env: &BuiltinEnv,
+    tools: &crate::tools::Tools,
+    path: &str,
+    title: &str,
+    args: Value,
+) -> koto::runtime::Result<KValue> {
+    if args.to_string().len() > MAX_READ_BYTES {
+        return Err("call inputs exceed 32 KiB".into());
+    }
+    let action = tools
+        .prepare(path, &args, &env.cancelled)
+        .map_err(koto::runtime::Error::from)?;
+    let id = env.next_call_id();
+    // Inputs and results can be private, so activity shows only the path.
+    (env.on_tool)(ToolEvent::Start {
+        id: id.clone(),
+        name: "call".into(),
+        kind: ToolKind::Other,
+        title: title.into(),
+        path: None,
+        raw_input: json!({"tool":path}),
+    });
+    let ask = crate::tools::Ask {
+        call_id: &id,
+        path,
+        input: &args,
+    };
+    let result = action.approve(&ask, &env.cancelled).and_then(|()| {
+        // Noted first, because a failed or timed out call may still have acted.
+        env.effects.push(format!("called {path}"));
+        action.run(&id, &args, &env.cancelled)
+    });
+    (env.on_tool)(ToolEvent::Finish {
+        id,
+        ok: result.is_ok(),
+        output: match &result {
+            Ok(text) => format!("returned {} bytes", text.len()),
+            Err(_) => "failed".into(),
+        },
+        diff: None,
+    });
+    match result {
+        Ok(text) => Ok(KValue::Str(truncate_utf8(&text, MAX_READ_BYTES).into())),
+        Err(error) => Err(truncate_utf8(&error, MAX_READ_BYTES).into()),
+    }
 }
 
 fn to_json(value: &KValue, depth: usize) -> koto::runtime::Result<Value> {
@@ -1019,10 +1081,20 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
     // run(command)
     {
         let env = env.clone();
+        let host = env
+            .workspace
+            .as_ref()
+            .and_then(|s| s.lock().unwrap().tools()?.host());
         prelude.add_fn("run", move |ctx| {
             env.check_cancelled()?;
-            let command = match ctx.args() {
-                [KValue::Str(cmd)] => cmd.as_str().to_string(),
+            let (command, folder) = match ctx.args() {
+                [KValue::Str(cmd)] => (cmd.as_str().to_string(), None),
+                [KValue::Str(cmd), KValue::Str(dir)] if host.is_some() => {
+                    (cmd.as_str().to_string(), Some(dir.as_str().to_string()))
+                }
+                _ if host.is_some() => {
+                    return Err("run expects a command and optionally a folder".into());
+                }
                 _ => return Err("run expects (command: String)".into()),
             };
 
@@ -1037,7 +1109,11 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
             });
 
             env.effects.push("ran a shell command".into());
-            match builtin_run(&env.root, &command, &env.cancelled) {
+            let result = match &host {
+                Some(host) => host.run(&id, &command, folder.as_deref(), &env.cancelled),
+                None => builtin_run(&env.root, &command, &env.cancelled),
+            };
+            match result {
                 Ok(res) => {
                     let mut output = format!("exit {}", res.status);
                     if !res.stdout.trim().is_empty() {
@@ -1486,13 +1562,6 @@ fn publish(path: &Path, expected: Option<&str>, content: &str) -> std::io::Resul
         let _ = fs::remove_file(temp);
     }
     result
-}
-
-struct RunResult {
-    ok: bool,
-    status: i32,
-    stdout: String,
-    stderr: String,
 }
 
 fn builtin_run(

@@ -7,7 +7,7 @@ use std::{collections::HashSet, sync::atomic::AtomicBool};
 
 pub(super) fn check(
     script: &str,
-    defined: impl Fn(&str) -> bool,
+    defined: impl Fn(&str, Option<&str>) -> bool,
     tools: Option<&Tools>,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
@@ -20,10 +20,23 @@ pub(super) fn check(
     for node in ast.nodes() {
         if let Node::Chain((ChainNode::Root(root), Some(next))) = &node.node
             && let Node::Id(name, _) = &ast.node(*root).node
-            && let Node::Chain((ChainNode::Call { args, .. }, _)) = &ast.node(*next).node
         {
-            roots.insert(u32::from(*root));
-            calls.push((*root, ast.constants().get_str(*name), args.first()));
+            let name = ast.constants().get_str(*name);
+            match &ast.node(*next).node {
+                Node::Chain((ChainNode::Call { args, .. }, _)) => {
+                    roots.insert(u32::from(*root));
+                    calls.push((*root, name, None, args.first()));
+                }
+                // `kota.read_note {…}`: a tool of a set the host offers.
+                Node::Chain((ChainNode::Id(member), Some(call))) if defined(name, None) => {
+                    if let Node::Chain((ChainNode::Call { .. }, _)) = &ast.node(*call).node {
+                        roots.insert(u32::from(*root));
+                        let member = ast.constants().get_str(*member);
+                        calls.push((*root, name, Some(member), None));
+                    }
+                }
+                _ => {}
+            }
         }
     }
     let mut known = HashSet::new();
@@ -40,12 +53,15 @@ pub(super) fn check(
             _ => {}
         }
     }
-    for (root, name, first) in calls {
+    for (root, name, member, first) in calls {
         if known.contains(name) {
             continue;
         }
-        let problem = if !defined(name) {
-            format!("'{name}' is not defined")
+        let problem = if !defined(name, member) {
+            match member {
+                Some(member) => format!("'{name}.{member}' is not defined"),
+                None => format!("'{name}' is not defined"),
+            }
         } else if name == "call"
             && let Some(tools) = tools
             && let Some(path) = first.and_then(|arg| literal(&ast, *arg))
