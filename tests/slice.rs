@@ -1293,3 +1293,68 @@ fn echo_rebuild_keeps_pinned_decision_and_goal_then_reopens_full_selection() {
     }
     assert!(session.rebuilds() >= 2);
 }
+
+fn echo_turn(dir: &TempDir, replies: Vec<&str>) -> (Arc<MockClient>, String) {
+    use kodama::agent::{AgentSession, LoopEvent};
+    let client = MockClient::new(replies);
+    let said = Arc::new(Mutex::new(String::new()));
+    let sink = said.clone();
+    AgentSession::new(dir.0.clone(), client.clone())
+        .echo_only()
+        .run_turn(
+            "test",
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(move |event| {
+                if let LoopEvent::TextChunk(text) = event {
+                    sink.lock().unwrap().push_str(&text);
+                }
+            }),
+        )
+        .unwrap();
+    let said = said.lock().unwrap().clone();
+    (client, said)
+}
+
+fn last_feedback(client: &MockClient, call: usize) -> String {
+    client.seen_messages.lock().unwrap()[call]
+        .iter()
+        .rfind(|m| m.content.contains("[Echo result]"))
+        .unwrap()
+        .content
+        .clone()
+}
+
+#[test]
+fn failed_script_lists_what_it_already_changed() {
+    let dir = TempDir::new("partial");
+    fs::write(dir.0.join("a.txt"), "one\n").unwrap();
+    fs::write(dir.0.join("b.txt"), "two\n").unwrap();
+    let (client, _) = echo_turn(
+        &dir,
+        vec![
+            "```echo\nread 'a.txt'\nread 'b.txt'\nedit 'a.txt', 'one', 'ONE'\nedit 'b.txt', 'zzz', 'TWO'\n```",
+            "```echo\nedit 'b.txt', 'zzz', 'TWO'\n```",
+            "```echo\nfinish 'done'\n```",
+        ],
+    );
+    assert_eq!(fs::read_to_string(dir.0.join("a.txt")).unwrap(), "ONE\n");
+    let partial = last_feedback(&client, 1);
+    assert!(partial.contains("not undone: changed a.txt."), "{partial}");
+    let clean = last_feedback(&client, 2);
+    assert!(!clean.contains("not undone"), "{clean}");
+}
+
+#[test]
+fn error_after_finish_returns_to_the_model_without_the_answer() {
+    let dir = TempDir::new("finish-error");
+    let (client, said) = echo_turn(
+        &dir,
+        vec![
+            "```echo\nfinish 'too early'\ncreate 'late.txt', 'x'\n```",
+            "```echo\nfinish 'really done'\n```",
+        ],
+    );
+    assert_eq!(said, "really done");
+    assert!(last_feedback(&client, 1).contains("The finish answer was not sent."));
+    assert!(!dir.0.join("late.txt").exists());
+}

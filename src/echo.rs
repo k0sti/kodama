@@ -255,6 +255,8 @@ pub(crate) struct Workspace {
     pub injected: String,
     pub fading: crate::fading::Context,
     pub done: bool,
+    /// Held until the script succeeds, so a failed script never reports success.
+    pub answer: Option<String>,
 }
 pub(crate) type Output = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -268,6 +270,55 @@ struct BuiltinEnv {
     call_counter: Arc<AtomicU64>,
     block_calls: Arc<AtomicU64>,
     on_tool: ToolSink,
+    effects: Effects,
+}
+
+/// What a script has already done, reported if a later line fails.
+#[derive(Clone, Default)]
+struct Effects(Arc<Mutex<Vec<String>>>);
+
+impl Effects {
+    fn push(&self, effect: String) {
+        let mut done = self.0.lock().unwrap();
+        if !done.contains(&effect) {
+            done.push(effect);
+        }
+    }
+
+    /// Pass tool events on and note each file that was written.
+    fn watch(&self, root: &Path, next: ToolSink) -> ToolSink {
+        let effects = self.clone();
+        let root = root.to_path_buf();
+        Arc::new(move |event| {
+            let diffs = match &event {
+                ToolEvent::Finish {
+                    ok: true,
+                    diff: Some(diff),
+                    ..
+                } => std::slice::from_ref(diff),
+                ToolEvent::BatchFinish { diffs, .. } => diffs.as_slice(),
+                _ => &[],
+            };
+            for diff in diffs {
+                if diff.old_text != diff.new_text || diff.old_text.is_empty() {
+                    let path = Path::new(&diff.path);
+                    let path = path.strip_prefix(&root).unwrap_or(path);
+                    effects.push(format!("changed {}", path.display()));
+                }
+            }
+            next(event);
+        })
+    }
+
+    fn note(&self) -> Option<String> {
+        let done = self.0.lock().unwrap();
+        (!done.is_empty()).then(|| {
+            format!(
+                "\nDone before this error and not undone: {}.",
+                done.join(", ")
+            )
+        })
+    }
 }
 
 impl BuiltinEnv {
@@ -354,15 +405,17 @@ pub(crate) fn execute(
         data.shift_remove("os");
     }
 
+    let effects = Effects::default();
     let env = BuiltinEnv {
+        on_tool: effects.watch(&canon_root, cfg.on_tool.clone()),
+        effects: effects.clone(),
         root: canon_root,
-        workspace,
-        output,
+        workspace: workspace.clone(),
+        output: output.clone(),
         client: cfg.client.clone(),
         cancelled: cfg.cancelled.clone(),
         call_counter: cfg.call_counter.clone(),
         block_calls: block_calls.clone(),
-        on_tool: cfg.on_tool.clone(),
     };
 
     let limited = env
@@ -397,8 +450,17 @@ pub(crate) fn execute(
     let cancelled = cfg.cancelled.load(Ordering::SeqCst);
     let tool_calls = block_calls.load(Ordering::SeqCst);
 
+    let answer = workspace.as_ref().and_then(|state| {
+        let mut state = state.lock().unwrap();
+        state.done &= run_res.is_ok();
+        state.answer.take()
+    });
+
     match run_res {
         Ok(value) => {
+            if let Some(answer) = answer {
+                output(answer);
+            }
             let return_value = match value {
                 KValue::Null => None,
                 other => match koto.value_to_string(other) {
@@ -414,13 +476,22 @@ pub(crate) fn execute(
                 tool_calls,
             }
         }
-        Err(err) => EchoOutcome {
-            stdout: truncate_utf8(&stdout, MAX_READ_BYTES),
-            return_value: None,
-            error: Some(err.to_string()),
-            cancelled,
-            tool_calls,
-        },
+        Err(err) => {
+            let mut error = err.to_string();
+            if let Some(note) = effects.note() {
+                error.push_str(&note);
+            }
+            if answer.is_some() {
+                error.push_str("\nThe finish answer was not sent.");
+            }
+            EchoOutcome {
+                stdout: truncate_utf8(&stdout, MAX_READ_BYTES),
+                return_value: None,
+                error: Some(error),
+                cancelled,
+                tool_calls,
+            }
+        }
     }
 }
 
@@ -578,6 +649,9 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                         ),
                         _ => return Err(format!("invalid arguments to {action}").into()),
                     };
+                    if result.is_ok() {
+                        env.effects.push(title.clone());
+                    }
                     let id = env.next_call_id();
                     (env.on_tool)(ToolEvent::Start {
                         id: id.clone(),
@@ -612,9 +686,12 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                 match action {
                     "say" | "finish" => {
                         if action == "finish" {
-                            workspace.lock().unwrap().done = true;
+                            let mut state = workspace.lock().unwrap();
+                            state.done = true;
+                            state.answer = Some(arg.into());
+                        } else {
+                            (env.output)(arg.into());
                         }
-                        (env.output)(arg.into());
                         Ok(KValue::Null)
                     }
                     "close" => {
@@ -833,6 +910,7 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                 raw_input: json!({ "command": command }),
             });
 
+            env.effects.push("ran a shell command".into());
             match builtin_run(&env.root, &command, &env.cancelled) {
                 Ok(res) => {
                     let mut output = format!("exit {}", res.status);
