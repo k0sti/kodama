@@ -8,10 +8,12 @@ pub mod echo;
 pub mod fading;
 mod frontmatter;
 pub mod mailbox;
+pub mod mcp;
 pub mod prompt;
 /// Records visible ACP turns in a per-agent Markdown log.
 pub mod stream;
 pub mod together;
+pub mod tools;
 
 /// The package version shared by the library and command-line binary.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

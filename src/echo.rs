@@ -1,6 +1,7 @@
 pub use batch::replace_files;
 mod batch;
-use crate::context::{Node, View};
+mod check;
+use crate::context::{Node, Selection, View};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -250,6 +251,7 @@ pub(crate) struct Workspace {
     pub limited: bool,
     pub mail: Option<crate::mailbox::Mailbox>,
     pub relay: bool,
+    pub tools: Option<Arc<crate::tools::Tools>>,
     pub view: View,
     versions: HashMap<PathBuf, String>,
     pub injected: String,
@@ -257,6 +259,12 @@ pub(crate) struct Workspace {
     pub done: bool,
     /// Held until the script succeeds, so a failed script never reports success.
     pub answer: Option<String>,
+}
+impl Workspace {
+    /// Relay turns only carry messages, so they get no tools.
+    fn tools(&self) -> Option<Arc<crate::tools::Tools>> {
+        self.tools.clone().filter(|_| !self.relay)
+    }
 }
 pub(crate) type Output = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -430,6 +438,19 @@ pub(crate) fn execute(
         builtins.shift_remove("ask");
     }
 
+    let tools = workspace.as_ref().and_then(|s| s.lock().unwrap().tools());
+    let prelude = koto.prelude().clone();
+    if let Err(problem) = check::check(script, |name| prelude.get(name).is_some(), tools.as_deref())
+    {
+        return EchoOutcome {
+            stdout: String::new(),
+            return_value: None,
+            error: Some(problem),
+            cancelled: false,
+            tool_calls: 0,
+        };
+    }
+
     let run_res = koto.compile_and_run(script);
 
     let mut stdout = captured_stdout
@@ -578,6 +599,82 @@ fn register_activity(prelude: &KMap, env: &BuiltinEnv, workspace: &Arc<Mutex<Wor
     });
 }
 
+fn register_call(prelude: &KMap, env: BuiltinEnv, tools: Arc<crate::tools::Tools>) {
+    prelude.add_fn("call", move |ctx| {
+        env.check_cancelled()?;
+        let (path, args) = match ctx.args() {
+            [KValue::Str(path)] => (path, json!({})),
+            [KValue::Str(path), args @ KValue::Map(_)] => (path, to_json(args, 0)?),
+            _ => return Err("call expects a tool path and a map of inputs".into()),
+        };
+        if args.to_string().len() > MAX_READ_BYTES {
+            return Err("call inputs exceed 32 KiB".into());
+        }
+        let action = tools
+            .prepare(path, &args)
+            .map_err(koto::runtime::Error::from)?;
+        let id = env.next_call_id();
+        // Inputs and results can be private, so activity shows only the path.
+        (env.on_tool)(ToolEvent::Start {
+            id: id.clone(),
+            name: "call".into(),
+            kind: ToolKind::Other,
+            title: format!("call {path}"),
+            path: None,
+            raw_input: json!({"tool":path.as_str()}),
+        });
+        // Noted first, because a failed or timed out call may still have acted.
+        env.effects.push(format!("called {path}"));
+        let result = action(&env.cancelled);
+        (env.on_tool)(ToolEvent::Finish {
+            id,
+            ok: result.is_ok(),
+            output: match &result {
+                Ok(text) => format!("returned {} bytes", text.len()),
+                Err(_) => "failed".into(),
+            },
+            diff: None,
+        });
+        match result {
+            Ok(text) => Ok(KValue::Str(truncate_utf8(&text, MAX_READ_BYTES).into())),
+            Err(error) => Err(truncate_utf8(&error, MAX_READ_BYTES).into()),
+        }
+    });
+}
+
+fn to_json(value: &KValue, depth: usize) -> koto::runtime::Result<Value> {
+    if depth > 16 {
+        return Err("call inputs are nested too deeply".into());
+    }
+    let list = |items: &[KValue]| {
+        items
+            .iter()
+            .map(|item| to_json(item, depth + 1))
+            .collect::<koto::runtime::Result<Vec<_>>>()
+            .map(Value::Array)
+    };
+    Ok(match value {
+        KValue::Null => Value::Null,
+        KValue::Bool(value) => json!(value),
+        KValue::Number(KNumber::I64(value)) => json!(value),
+        KValue::Number(KNumber::F64(value)) if value.is_finite() => json!(value),
+        KValue::Str(text) => json!(text.as_str()),
+        KValue::List(items) => list(&items.data())?,
+        KValue::Tuple(items) => list(items.data())?,
+        KValue::Map(map) => {
+            let mut object = serde_json::Map::new();
+            for (key, item) in map.data().iter() {
+                let KValue::Str(key) = key.value() else {
+                    return Err("call input names must be strings".into());
+                };
+                object.insert(key.to_string(), to_json(item, depth + 1)?);
+            }
+            Value::Object(object)
+        }
+        _ => return Err("call inputs must be plain values".into()),
+    })
+}
+
 fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
     if let Some(workspace) = &env.workspace {
         register_activity(prelude, &env, workspace);
@@ -674,7 +771,12 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                 });
             }
         }
+        let tools = workspace.lock().unwrap().tools();
+        if let Some(tools) = tools.clone() {
+            register_call(prelude, env.clone(), tools);
+        }
         for action in ["open", "pin", "close", "say", "finish"] {
+            let tools = tools.clone();
             let env = env.clone();
             let workspace = workspace.clone();
             prelude.add_fn(action, move |ctx| {
@@ -710,7 +812,13 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                             path: Some(arg.into()),
                             raw_input: json!({"path":arg}),
                         });
-                        let selection = Node::new(arg).load(&env.root).and_then(|item|{
+                        let node = tools.as_ref().and_then(|tools| tools.open(arg));
+                        let is_file = node.is_none();
+                        let loaded = match node {
+                            Some(text) => text.map(|text| Selection { text, snapshot: None }),
+                            None => Node::new(arg).load(&env.root),
+                        };
+                        let selection = loaded.and_then(|item|{
                             let state=workspace.lock().unwrap();
                             if state.limited && (action=="pin" || state.view.pinned.iter().any(|id|id==arg))
                                 && !state.fading.pin_fits(arg,item.render(arg,action).len()){
@@ -730,10 +838,17 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                         });
                         let selection = selection.map_err(koto::runtime::Error::from)?;
                         let mut state = workspace.lock().unwrap();
-                        state.view.select(arg, action == "pin");
+                        // A saved view only holds paths that can be rendered from files.
+                        if is_file {
+                            state.view.select(arg, action == "pin");
+                        }
                         let text = truncate_utf8(&selection.render(arg, action), MAX_READ_BYTES);
                         if state.limited {
-                            let pinned = state.view.pinned.iter().any(|id| id == arg);
+                            let pinned = if is_file {
+                                state.view.pinned.iter().any(|id| id == arg)
+                            } else {
+                                action == "pin"
+                            };
                             state.fading.open(arg, &text, pinned);
                         }
                         state.injected.push_str(&text);

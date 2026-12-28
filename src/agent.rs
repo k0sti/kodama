@@ -87,8 +87,27 @@ impl AgentSession {
     pub fn echo_only(mut self) -> Self {
         self.strict = true;
         self.workspace.lock().unwrap().limited = true;
-        self.messages[0] = ChatMessage::system(crate::prompt::echo_only_prompt());
+        self.set_prompt();
         self
+    }
+
+    /// Give the agent the host's mounted tools. They last the whole session.
+    pub fn with_tools(mut self, tools: Arc<crate::tools::Tools>) -> Self {
+        self.workspace.lock().unwrap().tools = Some(tools);
+        self.set_prompt();
+        self
+    }
+
+    fn set_prompt(&mut self) {
+        let mut prompt = if self.strict {
+            crate::prompt::echo_only_prompt().to_string()
+        } else {
+            system_prompt(&self.workspace_root)
+        };
+        if let Some(tools) = &self.workspace.lock().unwrap().tools {
+            prompt.push_str(&tools.prompt());
+        }
+        self.messages[0] = ChatMessage::system(prompt);
     }
 
     pub fn view(&self) -> crate::context::View {
@@ -108,9 +127,11 @@ impl AgentSession {
         {
             let mut state = self.workspace.lock().unwrap();
             let mail = state.mail.take();
+            let tools = state.tools.take();
             let fading = state.fading.empty();
             *state = Default::default();
             state.mail = mail;
+            state.tools = tools;
             state.fading = fading;
             state.limited = self.strict;
         }

@@ -9,7 +9,7 @@ See [ROADMAP.md](ROADMAP.md) for the remaining milestones.
 Agents and people can share a file tree while keeping separate views.
 Each agent chooses which nodes to open, pin and close. The diagram shows
 the intended architecture. Echo sessions now fade older file selections when
-rebuilding. Tool discovery remains a planned milestone.
+rebuilding. Hosts can mount [MCP tools](#mcp-tools) through the library.
 
 ```mermaid
 flowchart LR
@@ -207,6 +207,36 @@ messages on its next model call. Use `ms = inbox()` to consume them, then
 `reply ms[0].id, 'answer'` to respond to the original sender. Messages are
 limited to 1024 bytes each and eight pending per recipient. An idle peer
 needs a turn before it can answer.
+
+## Failed scripts
+
+Echo checks a script before it runs. A call to a name that is not defined
+anywhere, or to a tool that is not mounted, refuses the whole script.
+Koto is dynamic, so other faults appear while it runs. The error then
+lists the files changed, messages queued and tools called before it.
+Those actions stay in place. `finish` sends its answer only when the
+whole script succeeds. Use `batch` for edits that belong together.
+
+## MCP tools
+
+A host can mount [MCP](https://modelcontextprotocol.io) servers and
+choose which of their tools the agent may use. The CLI has no option for
+this yet. The host starts the server process and sandboxes it.
+
+```rust,ignore
+let client = mcp::Client::connect(stdout, stdin, Duration::from_secs(60))?;
+let tools = Tools::default().mount("web", "Fetch pages", client, &["fetch_page"])?;
+let session = session.with_tools(Arc::new(tools));
+```
+
+The prompt holds one line per server. `open 'tools/mcp/web'` lists its
+allowed tools and `open 'tools/mcp/web/fetch_page'` shows the input
+schema. `call 'tools/mcp/web/fetch_page', {url: '...'}` returns the text
+of the result, up to 32 KiB. The script waits for the result. Cancelling
+the turn or reaching the timeout stops the wait, but the server may still
+have acted. Activity events show the tool path and leave out inputs and
+results. Kodama speaks MCP 2026-07-28 and falls back to the `initialize`
+handshake for older servers. It supports text results only.
 
 ## Live activity in Echo turns
 
