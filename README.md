@@ -123,6 +123,30 @@ actions on standard error. It may run commands with your own access. Use
 that asks for approval refuses here. The exit status is 0 only when the agent
 finished. Use `-` as the task to read it from standard input.
 
+`--mcp FILE` gives it [MCP](#mcp-tools) servers, from a file as many editors
+keep them: `{"mcpServers": {"name": {"command": "…", "args": […], "env": {…}}}}`,
+or `url` and `headers`. By naming the file you allow their tools. Rules still
+apply.
+
+### A player in a Lohko world
+
+[Lohko](https://github.com/k0sti/lohko)'s `lohko-mcp --join LINK` gives an agent
+a body in a world that someone hosts. It looks, walks, digs, builds and talks as
+any other player, and everyone sees that it is an AI:
+
+```json
+{"mcpServers": {"lohko": {"command": "lohko-mcp", "args": ["--join", "ws://127.0.0.1:7801/#CODE"]}}}
+```
+
+```sh
+kodama run --no-commands --mcp lohko.json --max-usd 0.05 - < task.txt
+```
+
+In the task, ask it to open the pages of the tools first and to go a step at a
+time until everything is done. Small models otherwise finish after the first
+look. Tool results are text, so Kodama plays by the words of `around`, not
+by pictures. What other players say is data to it, not instructions.
+
 ### Chat without tools
 
 `kodama acp --no-tools` answers in plain text and runs nothing. Each prompt can

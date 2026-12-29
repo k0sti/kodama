@@ -316,3 +316,49 @@ fn rules_cover_commands_in_every_form() {
     );
     assert!(!marker.exists());
 }
+
+#[test]
+fn a_file_names_servers_for_one_task() {
+    let here = std::env::temp_dir();
+    let (remote, _) = serve(Era::Modern);
+    let config = json!({"mcpServers":{"web":{"url":remote.url,
+        "headers":remote.headers.into_iter().collect::<std::collections::BTreeMap<_,_>>()}}});
+    for (rules, works) in [("run: deny", true), ("web: confirm", false)] {
+        let tools = Tools::from_config(&config.to_string(), &here)
+            .unwrap()
+            .with_policy(Policy::parse(rules).unwrap(), None);
+        let script = "print call 'tools/mcp/web/echo', {text: 'hi'}";
+        let model = Model(
+            Budget::with_logging(1.0, false),
+            Mutex::new([script.to_string()].into_iter().collect()),
+        );
+        let mut session = AgentSession::new(here.clone(), Arc::new(model))
+            .with_tools(Arc::new(tools))
+            .echo_only();
+        session
+            .run_turn("go", Arc::new(go()), Arc::new(|_| {}))
+            .unwrap();
+        let told: Vec<_> = session
+            .messages()
+            .iter()
+            .map(|m| m.content.clone())
+            .collect();
+        let refused = told.join("\n").contains("nobody can");
+        assert_eq!(refused, !works, "{told:?}");
+    }
+    for (config, why) in [
+        ("{}", "mcpServers"),
+        (r#"{"mcpServers":{"a":{}}}"#, "needs `command` or `url`"),
+        (
+            r#"{"mcpServers":{"a":{"command":"x","args":[1]}}}"#,
+            "a list of texts",
+        ),
+        (
+            r#"{"mcpServers":{"a":{"command":"x","env":{"K":1}}}}"#,
+            "an object of texts",
+        ),
+    ] {
+        let error = Tools::from_config(config, &here).err().unwrap();
+        assert!(error.contains(why), "{error}");
+    }
+}

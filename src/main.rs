@@ -72,7 +72,7 @@ fn print_usage() {
          Usage:\n\
            kodama --version\n\
            kodama render --root DIR --view FILE\n\
-           kodama run [--root DIR] [--no-commands] [OPTIONS] TASK\n\
+           kodama run [--root DIR] [--no-commands] [--mcp FILE] [OPTIONS] TASK\n\
            kodama acp [--echo-only | --no-tools] [OPTIONS]\n\
          \n\
          Options: [--model <id>] [--key-file <path>] [--base-url <url>] [--max-usd <amount>]\n\
@@ -145,12 +145,14 @@ fn run_task(args: &[String]) -> Result<ExitCode, String> {
     let mut options = Options::new();
     let mut root = PathBuf::from(".");
     let mut commands = true;
+    let mut servers = None;
     let mut task = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--root" => root = rest.next().ok_or("--root requires a value")?.into(),
             "--no-commands" => commands = false,
+            "--mcp" => servers = Some(PathBuf::from(rest.next().ok_or("--mcp requires a file")?)),
             flag if flag.starts_with("--") => {
                 if !options.take(flag, &mut rest)? {
                     return Err(format!("unknown run flag: {flag}"));
@@ -168,14 +170,19 @@ fn run_task(args: &[String]) -> Result<ExitCode, String> {
         .canonicalize()
         .map_err(|e| format!("{}: {e}", root.display()))?;
     let client = options.client()?;
-    let mut agent = AgentSession::new(root, client.clone());
+    let mut tools = match servers {
+        Some(path) => std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| kodama::tools::Tools::from_config(&text, &root))
+            .map_err(|e| format!("{}: {e}", path.display()))?,
+        None => kodama::tools::Tools::default(),
+    };
     if let Some(path) = std::env::var_os("KODAMA_POLICY").filter(|p| !p.is_empty()) {
         // Nobody can approve anything here, so a rule that asks refuses.
         let policy = kodama::policy::Policy::load(std::path::Path::new(&path));
-        agent = agent.with_tools(Arc::new(
-            kodama::tools::Tools::default().with_policy(policy, None),
-        ));
+        tools = tools.with_policy(policy, None);
     }
+    let mut agent = AgentSession::new(root, client.clone()).with_tools(Arc::new(tools));
     agent = agent.echo_only();
     if commands {
         agent = agent.with_commands();

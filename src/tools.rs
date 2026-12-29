@@ -156,6 +156,50 @@ impl Tools {
         self.add(name, Start::Remote(remote, approve))
     }
 
+    /// The servers of a file as editors keep them: `{"mcpServers": {"name":
+    /// {"command": "…", "args": […], "env": {…}}}}`, or `url` and `headers`.
+    /// Whoever names the file allows their tools. Rules still apply.
+    pub fn from_config(text: &str, cwd: &std::path::Path) -> Result<Self, String> {
+        let config: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let servers = config["mcpServers"].as_object();
+        let servers = servers.ok_or("there is no `mcpServers` object")?;
+        let approve: Approve = Arc::new(|_, _| Ok(()));
+        let mut tools = Self::default();
+        for (name, server) in servers {
+            let wrong = |key: &str, what: &str| format!("server '{name}': `{key}` must be {what}");
+            let pairs = |key: &str| match &server[key] {
+                Value::Null => Ok(Vec::new()),
+                Value::Object(all) => all
+                    .iter()
+                    .map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| wrong(key, "an object of texts")),
+                _ => Err(wrong(key, "an object of texts")),
+            };
+            if let Some(url) = server["url"].as_str() {
+                let headers = pairs("headers")?;
+                let url = url.into();
+                tools = tools.remote(name, Remote { url, headers }, approve.clone());
+                continue;
+            }
+            let command = server["command"].as_str();
+            let command = command.ok_or(format!("server '{name}' needs `command` or `url`"))?;
+            let args = match &server["args"] {
+                Value::Null => Vec::new(),
+                args => serde_json::from_value(args.clone())
+                    .map_err(|_| wrong("args", "a list of texts"))?,
+            };
+            let launch = Launch {
+                command: command.into(),
+                args,
+                env: pairs("env")?,
+                cwd: cwd.into(),
+            };
+            tools = tools.launch(name, launch, approve.clone());
+        }
+        Ok(tools)
+    }
+
     /// Apply a person's rules. `confirm` asks them where a rule says so, and
     /// without it such an action is refused.
     pub fn with_policy(mut self, policy: Policy, confirm: Option<Approve>) -> Self {
