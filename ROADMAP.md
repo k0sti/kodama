@@ -23,7 +23,8 @@ Keep the project slim, measure early and keep the build/test loop short.
 
 Order: M0 → M1 → M2 → M3. M4 and M5 can proceed in parallel after M3;
 both feed M6, followed by M7. M0 to M6 and M8 are built. M7 is built on
-Kodama's side. M9 and M10 depend on Kide.
+Kodama's side. For M9 the branch, merge and mirror tool is built and tested
+([kide/](kide/README.md)); development has not moved there yet. M10 is open.
 
 ## Later
 
