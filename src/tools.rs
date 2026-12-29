@@ -35,6 +35,11 @@ pub struct RunResult {
 /// The host decides on each one, since the agent's own process can't be trusted
 /// to. `id` is the tool call's ACP ID.
 pub trait Host: Send + Sync {
+    /// Instructions for the person's own agent in place of the general ones.
+    /// Helpers and single questions keep theirs.
+    fn instructions(&self) -> Option<&str> {
+        None
+    }
     /// Names and one-line descriptions of the tool sets the host offers.
     fn servers(&self) -> Vec<(String, String)>;
     fn tools(&self, server: &str, cancelled: &AtomicBool) -> Result<Vec<Tool>, String>;

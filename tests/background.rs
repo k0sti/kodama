@@ -77,6 +77,9 @@ struct Computer {
 }
 
 impl Host for Computer {
+    fn instructions(&self) -> Option<&str> {
+        Some("You are Kodama on this computer.")
+    }
     fn servers(&self) -> Vec<(String, String)> {
         vec![("web".into(), "Pages".into())]
     }
@@ -274,6 +277,18 @@ fn a_started_call_does_not_block_and_can_be_awaited() {
 }
 
 #[test]
+fn work_started_just_before_finish_begins_in_the_turn() {
+    for _ in 0..20 {
+        let mut s = setup(&["start_run 'make'\nfinish 'started'"], 0, silent);
+        s.turn(None);
+        let events = s.events.lock().unwrap();
+        let begun =
+            |e: &ToolEvent| matches!(e, ToolEvent::Start { title, .. } if title.contains("make"));
+        assert!(events.iter().any(begun));
+    }
+}
+
+#[test]
 fn a_later_result_is_announced_once_and_opens_in_parts() {
     let mut s = setup(
         &[
@@ -400,6 +415,7 @@ fn a_helper_sees_only_its_goal_and_view_and_can_only_read() {
                 .collect::<String>();
             assert!(!all.contains("private thought") && !all.contains("first"));
             assert!(messages[0].content.contains("You can read."));
+            assert!(!messages[0].content.contains("on this computer"));
             for name in ["start_run", "h = spawn", "judge"] {
                 assert!(!messages[0].content.contains(name), "{name}");
             }
@@ -427,6 +443,8 @@ fn a_helper_sees_only_its_goal_and_view_and_can_only_read() {
     s.turn(None);
     let told = s.told();
     assert!(told.contains("it says second"), "{told}");
+    let own = &s.seen.lock().unwrap()[0][0].content;
+    assert!(own.starts_with("You are Kodama on this computer.") && own.contains("h = spawn"));
     assert!(!s.root.join("made.txt").exists());
     assert!(s.computer.calls.lock().unwrap().is_empty());
 }

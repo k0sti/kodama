@@ -183,6 +183,7 @@ pub(super) fn register(
                 _ => return Err(format!("invalid arguments to {action}").into()),
             };
             let path = started.map_err(koto::runtime::Error::from)?;
+            jobs.begin(&path);
             env.block_calls.fetch_add(1, Ordering::SeqCst);
             env.effects.push(format!("started {path}"));
             Ok(KValue::Str(path.into()))
@@ -294,6 +295,11 @@ pub(super) fn register(
 impl BuiltinEnv {
     fn stopped_by(mut self, running: &Running) -> Self {
         self.cancelled = running.cancelled.clone();
+        let (events, begun) = (self.on_tool.clone(), running.begun.clone());
+        self.on_tool = Arc::new(move |event| {
+            events(event);
+            begun.store(true, Ordering::SeqCst);
+        });
         self
     }
 }

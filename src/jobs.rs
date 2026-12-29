@@ -119,6 +119,8 @@ pub struct Job {
     cancel: Arc<AtomicBool>,
     /// Whether the agent has been told how it ended.
     seen: bool,
+    /// Whether its first action has begun.
+    begun: Arc<AtomicBool>,
     /// What it last said about itself while running.
     note: Arc<Mutex<String>>,
     pub(crate) worker: Worker,
@@ -234,6 +236,7 @@ impl Jobs {
             job.seen = false;
             job.judged = false;
             job.cancel = Arc::default();
+            job.begun = Arc::default();
             let job = job.clone();
             save(state.dir.as_deref(), &job);
             (id, helper)
@@ -252,6 +255,7 @@ impl Jobs {
             Running {
                 cancelled: state.jobs[&id].cancel.clone(),
                 note: state.jobs[&id].note.clone(),
+                begun: state.jobs[&id].begun.clone(),
             }
         };
         // A strong reference would keep the work alive after its session.
@@ -270,6 +274,19 @@ impl Jobs {
             let job = job.clone();
             save(state.dir.as_deref(), &job);
         });
+    }
+
+    /// Give a job a moment to begin. Otherwise the turn could end first, and a
+    /// host only accepts new actions during a turn.
+    pub(crate) fn begin(&self, path: &str) {
+        let until = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < until
+            && self
+                .get(path)
+                .is_ok_and(|job| job.status == Status::Running && !job.begun.load(Ordering::SeqCst))
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     pub(crate) fn get(&self, path: &str) -> Result<Job, String> {
@@ -422,6 +439,7 @@ impl Jobs {
 pub(crate) struct Running {
     pub cancelled: Arc<AtomicBool>,
     pub note: Arc<Mutex<String>>,
+    pub begun: Arc<AtomicBool>,
 }
 
 impl Job {
@@ -492,6 +510,7 @@ impl State {
             cancel: Arc::default(),
             seen: false,
             note: Arc::default(),
+            begun: Arc::default(),
             worker,
             judged: false,
             helper,
@@ -569,6 +588,7 @@ fn decode(path: &str, source: &str) -> Option<Job> {
         cancel: Arc::default(),
         seen: true,
         note: Arc::default(),
+        begun: Arc::default(),
         worker: Worker {
             kind: head["kind"].as_str().unwrap_or("").into(),
             model: head["model"].as_str().unwrap_or("").into(),

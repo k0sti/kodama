@@ -259,12 +259,17 @@ impl Streams {
         log.active = Some(req["id"].clone());
         Ok(())
     }
-    /// Record an action outside the sandbox in the registered agent's stream,
-    /// if this host serves one.
-    pub fn action(&mut self, session: &str, detail: Value) -> io::Result<()> {
-        let active = self.logs.get(session).and_then(|log| log.active.clone());
-        match (&self.agent, active) {
-            (Some(agent), Some(id)) => agent.action(&id, detail),
+    /// The open turn of a session, under its name in the registered agent's
+    /// stream. An outer None means that no turn is open.
+    pub fn turn(&self, session: &str) -> Option<Option<String>> {
+        let id = self.logs.get(session)?.active.as_ref()?;
+        Some(self.agent.as_ref().and_then(|agent| agent.turn(id)))
+    }
+    /// Record an action outside the sandbox under the turn it began in, if this
+    /// host serves a registered agent.
+    pub fn action(&self, turn: Option<&str>, detail: Value) -> io::Result<()> {
+        match (&self.agent, turn) {
+            (Some(agent), Some(turn)) => agent.action(turn, detail),
             (None, _) => Ok(()),
             (_, None) => Err(io::Error::other("no open turn for this action")),
         }

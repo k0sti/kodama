@@ -149,13 +149,16 @@ impl AgentLog {
         }
     }
 
-    /// Something the agent did outside its sandbox, during request `id`. A
-    /// later line with the same `action` replaces an earlier one in a reader.
-    pub fn action(&self, id: &Value, detail: Value) -> io::Result<()> {
-        match self.turns.get(&id.to_string()) {
-            Some(turn) => self.event(&turn.turn, "action", detail),
-            None => Err(io::Error::other("no open turn for this action")),
-        }
+    /// The name of the open turn of request `id`.
+    pub fn turn(&self, id: &Value) -> Option<String> {
+        Some(self.turns.get(&id.to_string())?.turn.clone())
+    }
+
+    /// Something the agent did outside its sandbox in `turn`. A later line with
+    /// the same `action` replaces an earlier one in a reader. Background work
+    /// keeps the turn it began in, also after that has ended.
+    pub fn action(&self, turn: &str, detail: Value) -> io::Result<()> {
+        self.event(turn, "action", detail)
     }
 
     /// Replace `view.json`: what the agent holds in its context during request
@@ -264,9 +267,10 @@ mod tests {
         log.text(&json!(7), "lo");
         log.text(&json!(8), "ignored");
         assert!(log.is_open(&json!(7)));
-        log.action(&json!(7), json!({"action":"a1","state":"done"}))
+        let turn = log.turn(&json!(7)).unwrap();
+        log.action(&turn, json!({"action":"a1","state":"running"}))
             .unwrap();
-        assert!(log.action(&json!(8), json!({})).is_err());
+        assert!(log.turn(&json!(8)).is_none());
         let view = json!({"nodes":[{"path":"a.md","state":"open","tokens":3}],"text":"private"});
         log.view(&json!(7), &view).unwrap();
         log.view(&json!(8), &json!({"nodes":[]})).unwrap();
@@ -281,6 +285,9 @@ mod tests {
             .unwrap();
         assert!(!log.is_open(&json!(7)));
         log.user("s1", &json!(9), "again").unwrap();
+        // It ends during a later turn but still belongs to the first one.
+        log.action(&turn, json!({"action":"a1","state":"done"}))
+            .unwrap();
         log.finish(&json!(9), &json!({"error":{"message":"secret"}}))
             .unwrap();
         log.finish(&json!(9), &json!({"result":{"stopReason":"end_turn"}}))
@@ -291,7 +298,11 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 7);
+        assert_eq!(
+            (&lines[5]["turn"], &lines[5]["state"]),
+            (&json!("s1:7"), &json!("done"))
+        );
         assert_eq!(lines[2]["kind"], "action");
         assert_eq!(lines[2]["turn"], "s1:7");
         assert_eq!(lines[0]["source"], "web");
@@ -308,7 +319,7 @@ mod tests {
             (&lines[3]["text"], &lines[3]["status"]),
             (&json!("hello"), &json!("done"))
         );
-        assert_eq!(lines[5]["status"], "error");
+        assert_eq!(lines[6]["status"], "error");
         assert!(!text.contains("secret") && !text.contains("ignored"));
         let stream = fs::read_to_string(dir.join("stream.md")).unwrap();
         assert!(

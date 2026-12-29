@@ -156,12 +156,13 @@ impl AgentSession {
     }
 
     fn set_prompt(&mut self) {
-        let mut prompt = if self.strict {
-            crate::prompt::echo_only_prompt().to_string()
-        } else {
-            system_prompt(&self.workspace_root)
-        };
         let state = self.workspace.lock().unwrap();
+        let host = state.tools.as_ref().and_then(|tools| tools.host());
+        let mut prompt = match host.as_ref().and_then(|host| host.instructions()) {
+            Some(text) if state.rights.depth == 0 => text.to_string(),
+            _ if self.strict => crate::prompt::echo_only_prompt().to_string(),
+            _ => system_prompt(&self.workspace_root),
+        };
         if let Some(tools) = &state.tools {
             prompt.push_str(&tools.prompt());
         }
