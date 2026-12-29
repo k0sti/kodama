@@ -13,6 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The connection outlives our own wait, so a late answer is always reported as
+/// one that may have acted, never as a server that could not be reached.
+const SPARE: Duration = Duration::from_secs(1);
+
 pub(super) struct Http {
     remote: Remote,
     /// Of servers that start with `initialize`: the agreed version and session.
@@ -68,7 +72,7 @@ impl Http {
                 (self.remote.url.clone(), request.clone(), abandoned.clone());
             // Reading blocks, so it gets a thread that ends by its own timeout.
             thread::spawn(move || {
-                let _ = sender.send(post(&url, &headers, &request, timeout, &abandoned));
+                let _ = sender.send(post(&url, &headers, &request, timeout + SPARE, &abandoned));
             });
         }
         let started = Instant::now();

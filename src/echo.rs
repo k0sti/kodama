@@ -204,13 +204,13 @@ pub(crate) fn parse_reply(text: &str) -> EchoReply {
 
 /// In-memory `KotoFile` capturing Koto `print` output so ACP stdout is never polluted.
 #[derive(Clone)]
-struct CaptureStream {
+pub(crate) struct CaptureStream {
     id: KString,
     buf: Arc<Mutex<String>>,
 }
 
 impl CaptureStream {
-    fn new(id: &str, buf: Arc<Mutex<String>>) -> Self {
+    pub(crate) fn new(id: &str, buf: Arc<Mutex<String>>) -> Self {
         Self { id: id.into(), buf }
     }
 }
@@ -810,7 +810,7 @@ fn act(
     result
 }
 
-fn to_json(value: &KValue, depth: usize) -> koto::runtime::Result<Value> {
+pub(crate) fn to_json(value: &KValue, depth: usize) -> koto::runtime::Result<Value> {
     if depth > 16 {
         return Err("call inputs are nested too deeply".into());
     }

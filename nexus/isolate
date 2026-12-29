@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+[ "$#" = 1 ] && [ "$1" = nexus ] || exit 64
+cd /
+exec /usr/bin/prlimit --as=536870912 --cpu=30 --core=0 -- \
+    /usr/bin/bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL \
+    --clearenv --ro-bind /opt/kodama/root / --chdir / -- /kodama nexus

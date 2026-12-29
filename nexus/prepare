@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stage a new, empty root from a trusted native Linux release build.
+set -eu
+[ "$#" = 2 ]
+mkdir "$2"
+install -m 0555 "$1" "$2/kodama"
+libs=$(ldd "$1")
+printf '%s\n' "$libs" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' |
+while read -r lib; do
+    install -D -m 0555 "$lib" "$2$lib" || exit 1
+done

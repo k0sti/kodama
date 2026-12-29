@@ -12,6 +12,8 @@ mod frontmatter;
 pub mod jobs;
 pub mod mailbox;
 pub mod mcp;
+/// Kota's isolated worker, which reaches the world only through its parent.
+pub mod nexus;
 /// A person's rules for outside actions.
 pub mod policy;
 pub mod prompt;

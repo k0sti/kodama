@@ -601,7 +601,7 @@ fn typed(env: &BuiltinEnv, prompt: &str, shape: &Value) -> Result<Value, String>
     Err(format!("no usable answer after two tries: {problem}"))
 }
 
-fn from_json(value: &Value) -> KValue {
+pub(crate) fn from_json(value: &Value) -> KValue {
     match value {
         Value::Null => KValue::Null,
         Value::Bool(value) => KValue::Bool(*value),

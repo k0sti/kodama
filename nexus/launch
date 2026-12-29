@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+[ "$#" = 1 ] && [ "$1" = nexus ] || exit 64
+exec /usr/bin/sudo -n -u kodama-nexus -- /opt/kodama/isolate nexus

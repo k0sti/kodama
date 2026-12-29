@@ -145,6 +145,8 @@ pub struct ChatResponse {
 
 #[derive(Debug)]
 pub enum ChatError {
+    /// The answer stopped before its end, so its cost is not known.
+    Incomplete,
     Cancelled,
     Budget(BudgetExceeded),
     Transport(String),
@@ -154,6 +156,7 @@ pub enum ChatError {
 impl fmt::Display for ChatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Incomplete => f.write_str("Incomplete provider response"),
             Self::Cancelled => f.write_str("request cancelled"),
             Self::Budget(err) => write!(f, "{err}"),
             Self::Transport(msg) => write!(f, "provider HTTP error: {msg}"),
@@ -171,6 +174,22 @@ pub trait ChatClient: Send + Sync {
         cancelled: &AtomicBool,
         on_event: &mut dyn FnMut(ChatEvent),
     ) -> Result<ChatResponse, ChatError>;
+
+    /// One answer of at most `limit` tokens, paid for by a reserved chat turn.
+    fn chat_limited(
+        &self,
+        _limit: u32,
+        messages: &[ChatMessage],
+        cancelled: &AtomicBool,
+        on_event: &mut dyn FnMut(ChatEvent),
+    ) -> Result<ChatResponse, ChatError> {
+        self.chat(messages, cancelled, on_event)
+    }
+
+    /// Whether the exact price of a chat turn is known.
+    fn supports_chat_only(&self) -> bool {
+        self.model() == DEFAULT_MODEL
+    }
 
     fn model(&self) -> &str;
     fn context_window(&self) -> u64;
@@ -348,9 +367,10 @@ impl From<ApiUsage> for Usage {
     }
 }
 
-impl ChatClient for TogetherClient {
-    fn chat(
+impl TogetherClient {
+    fn request(
         &self,
+        limit: Option<u32>,
         messages: &[ChatMessage],
         cancelled: &AtomicBool,
         on_event: &mut dyn FnMut(ChatEvent),
@@ -362,7 +382,13 @@ impl ChatClient for TogetherClient {
             .budget
             .check_available()
             .map_err(ChatError::Budget)?;
-        let (_hold, max_tokens) = self.reserve(messages).map_err(ChatError::Budget)?;
+        let (_hold, max_tokens) = match limit {
+            Some(limit) => (None, limit),
+            None => {
+                let (hold, tokens) = self.reserve(messages).map_err(ChatError::Budget)?;
+                (Some(hold), tokens)
+            }
+        };
 
         let url = format!(
             "{}/chat/completions",
@@ -475,13 +501,17 @@ impl ChatClient for TogetherClient {
             }
             if !completed {
                 self.estimate(messages, text.len() + reasoning.len());
-                return Err(ChatError::Protocol("Incomplete provider response".into()));
+                return Err(ChatError::Incomplete);
             }
         } else {
             let raw = response
                 .into_body()
                 .read_to_string()
                 .map_err(|e| ChatError::Transport(e.to_string()))?;
+            if cancelled.load(Ordering::SeqCst) {
+                self.estimate(messages, raw.len());
+                return Err(ChatError::Cancelled);
+            }
             let chunk: StreamChunk = serde_json::from_str(&raw)
                 .map_err(|e| ChatError::Protocol(format!("bad JSON response: {e}")))?;
             truncated = chunk.truncated();
@@ -517,6 +547,31 @@ impl ChatClient for TogetherClient {
             cost_usd: record.call_cost_usd,
             budget: record.snapshot,
         })
+    }
+}
+
+impl ChatClient for TogetherClient {
+    fn chat(
+        &self,
+        messages: &[ChatMessage],
+        cancelled: &AtomicBool,
+        on_event: &mut dyn FnMut(ChatEvent),
+    ) -> Result<ChatResponse, ChatError> {
+        self.request(None, messages, cancelled, on_event)
+    }
+
+    fn chat_limited(
+        &self,
+        limit: u32,
+        messages: &[ChatMessage],
+        cancelled: &AtomicBool,
+        on_event: &mut dyn FnMut(ChatEvent),
+    ) -> Result<ChatResponse, ChatError> {
+        self.request(Some(limit), messages, cancelled, on_event)
+    }
+
+    fn supports_chat_only(&self) -> bool {
+        self.config.model == DEFAULT_MODEL && self.config.base_url == DEFAULT_BASE_URL
     }
 
     fn model(&self) -> &str {

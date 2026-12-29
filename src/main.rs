@@ -51,6 +51,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("nexus") if args.len() == 1 => kodama::nexus::run(),
         _ => {
             eprintln!("Unknown arguments. Use `kodama --help` for usage.");
             ExitCode::FAILURE
@@ -65,7 +66,7 @@ fn print_usage() {
          Usage:\n\
            kodama --version\n\
            kodama render --root DIR --view FILE\n\
-           kodama acp [--echo-only] [--model <id>] [--key-file <path>] [--base-url <url>] [--max-usd <amount>]\n\
+           kodama acp [--echo-only | --no-tools] [--model <id>] [--key-file <path>] [--base-url <url>] [--max-usd <amount>]\n\
          \n\
          Notes:\n\
            Default model: {DEFAULT_MODEL}\n\
@@ -80,12 +81,14 @@ fn run_acp(args: &[String]) -> Result<(), String> {
         std::env::var("KODAMA_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
     let mut key_file: Option<PathBuf> = None;
     let mut echo_only = false;
+    let mut chat_only = false;
     let mut max_usd = HARD_SPEND_CAP_USD;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--echo-only" => echo_only = true,
+            "--no-tools" => chat_only = true,
             "--model" => {
                 i += 1;
                 model = args
@@ -145,6 +148,9 @@ fn run_acp(args: &[String]) -> Result<(), String> {
 
     let stdin = BufReader::new(io::stdin());
     let stdout = io::stdout();
+    if chat_only {
+        return acp::serve_chat(stdin, stdout, client).map_err(|e| format!("ACP I/O error: {e}"));
+    }
     let mut history = std::env::var_os("KODAMA_STREAM_DIR")
         .filter(|p| !p.is_empty())
         .map(|p| {

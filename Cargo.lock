@@ -301,6 +301,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "koto",
+ "koto_lexer",
+ "libc",
  "proc-macro2",
  "rustls",
  "serde",

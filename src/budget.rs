@@ -4,6 +4,11 @@ use std::sync::{Arc, Mutex};
 /// Hard spend cap enforced in code across all model calls (main loop and `ask`).
 pub const HARD_SPEND_CAP_USD: f64 = 1.00;
 
+/// The most one chat-only turn can cost, and the sizes that keep it below that.
+pub const CHAT_TURN_MICRO_USD: u64 = 15_000;
+pub const CHAT_INPUT_LIMIT: usize = 32_768;
+pub const CHAT_OUTPUT_LIMIT: u32 = 4096;
+
 pub const LOCAL_PREFIX: &str = "local/";
 
 /// Token pricing in USD per 1,000,000 tokens.
@@ -150,6 +155,7 @@ struct BudgetState {
     output_tokens: u64,
     last_context_tokens: u64,
     calls: u64,
+    chat_reserved_micro_usd: u64,
     /// Set aside for requests that are still running.
     held_usd: f64,
 }
@@ -200,6 +206,7 @@ impl Budget {
                 last_context_tokens: 0,
                 calls: 0,
                 held_usd: 0.0,
+                chat_reserved_micro_usd: 0,
             })),
             parent: None,
             log_to_stderr,
@@ -254,6 +261,20 @@ impl Budget {
             budget: self.clone(),
             amount,
         })
+    }
+
+    /// Reserve a whole chat turn for the life of the process, even if it fails.
+    /// Reported spending overlaps this and is only for display.
+    pub(crate) fn reserve_chat_turn(&self, micros: u64) -> bool {
+        let mut state = self.state.lock().expect("budget mutex poisoned");
+        let next = state.chat_reserved_micro_usd + micros;
+        if next as f64 / 1e6 > state.cap_usd
+            || state.spent_usd + micros as f64 / 1e6 > state.cap_usd
+        {
+            return false;
+        }
+        state.chat_reserved_micro_usd = next;
+        true
     }
 
     pub fn check_available(&self) -> Result<BudgetSnapshot, BudgetExceeded> {

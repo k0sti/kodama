@@ -1,5 +1,7 @@
 mod activity;
+mod chat;
 use activity::Activity;
+pub use chat::serve_chat;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
