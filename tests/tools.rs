@@ -183,8 +183,12 @@ fn run(scripts: &[&str], timeout: Duration, cancel_after: Option<Duration>) -> R
     });
     let cancelled = Arc::new(AtomicBool::new(false));
     if let Some(delay) = cancel_after {
-        let cancelled = cancelled.clone();
+        let (cancelled, log) = (cancelled.clone(), log.clone());
         thread::spawn(move || {
+            // From when the server has the call: before that, none is cancelled.
+            while requests(&log, "tools/call").is_empty() {
+                thread::sleep(Duration::from_millis(2));
+            }
             thread::sleep(delay);
             cancelled.store(true, Ordering::SeqCst);
         });
