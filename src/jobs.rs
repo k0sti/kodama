@@ -396,6 +396,22 @@ impl Jobs {
         })
     }
 
+    /// How many jobs have not ended yet.
+    pub fn running(&self) -> usize {
+        let jobs = &self.0.lock().unwrap().jobs;
+        jobs.values()
+            .filter(|j| j.status == Status::Running)
+            .count()
+    }
+
+    /// Path, title and state of each job, without its text.
+    pub(crate) fn brief(&self) -> Vec<serde_json::Value> {
+        let jobs = &self.0.lock().unwrap().jobs;
+        jobs.values()
+            .map(|j| serde_json::json!({"path":j.path,"title":j.title,"status":j.status.as_str()}))
+            .collect()
+    }
+
     /// Every job with its state, oldest first.
     pub fn list(&self) -> Vec<Job> {
         self.0.lock().unwrap().jobs.values().cloned().collect()

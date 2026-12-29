@@ -7,6 +7,7 @@
 //! agents/<name>/agent.md      registry entry (must exist)
 //! agents/<name>/events.jsonl  one JSON object per line, append-only
 //! agents/<name>/stream.md     the same turns, readable
+//! agents/<name>/view.json     what is in the agent's context now, replaced
 //! ```
 //!
 //! Event lines: `{"at":ms,"turn":id,"source":"zed","kind":"user","text":…}`
@@ -157,6 +158,36 @@ impl AgentLog {
         }
     }
 
+    /// Replace `view.json`: what the agent holds in its context during request
+    /// `id`. It names files and tools, never their contents.
+    pub fn view(&self, id: &Value, view: &Value) -> io::Result<()> {
+        const LIMIT: usize = 64 * 1024;
+        let Some(turn) = self.turns.get(&id.to_string()) else {
+            return Ok(());
+        };
+        let mut out = json!({"at":now(),"turn":turn.turn,"source":self.source});
+        for key in ["model", "nodes", "jobs", "tokens", "rebuilds", "budget"] {
+            out[key] = view[key].clone();
+        }
+        let text = format!("{out}\n");
+        if text.len() > LIMIT {
+            return Ok(());
+        }
+        refuse_links(&self.dir)?;
+        // A hidden sibling, so a reader never sees half a file.
+        let part = self.dir.join(".view.json.part");
+        refuse_links(&part)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&part)?.write_all(text.as_bytes())?;
+        std::fs::rename(part, self.dir.join("view.json"))
+    }
+
     pub fn is_open(&self, id: &Value) -> bool {
         self.turns.contains_key(&id.to_string())
     }
@@ -236,6 +267,16 @@ mod tests {
         log.action(&json!(7), json!({"action":"a1","state":"done"}))
             .unwrap();
         assert!(log.action(&json!(8), json!({})).is_err());
+        let view = json!({"nodes":[{"path":"a.md","state":"open","tokens":3}],"text":"private"});
+        log.view(&json!(7), &view).unwrap();
+        log.view(&json!(8), &json!({"nodes":[]})).unwrap();
+        let saved = fs::read_to_string(dir.join("view.json")).unwrap();
+        assert!(!saved.contains("private") && !dir.join(".view.json.part").exists());
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            (&saved["turn"], &saved["nodes"]),
+            (&json!("s1:7"), &view["nodes"])
+        );
         log.finish(&json!(7), &json!({"result":{"stopReason":"end_turn"}}))
             .unwrap();
         assert!(!log.is_open(&json!(7)));

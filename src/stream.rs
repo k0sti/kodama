@@ -272,7 +272,15 @@ impl Streams {
     /// Only record visible messages and short action receipts. No reasoning,
     /// raw tool inputs, file contents, or provider error payloads.
     pub fn receive(&mut self, msg: &Value) -> io::Result<()> {
-        if msg["method"] == "session/update" {
+        if msg["method"] == "_kodama/view" {
+            let view = &msg["params"];
+            if let Some(agent) = &self.agent
+                && let Some(id) = view["sessionId"].as_str()
+                && let Some(turn) = self.logs.get(id).and_then(|log| log.active.as_ref())
+            {
+                agent.view(turn, view)?;
+            }
+        } else if msg["method"] == "session/update" {
             let p = &msg["params"];
             let Some(log) = p["sessionId"]
                 .as_str()

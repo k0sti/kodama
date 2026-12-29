@@ -566,6 +566,20 @@ fn echo_only_rejects_unseen_edits_and_disables_the_shell() {
 }
 
 #[test]
+fn a_host_can_let_an_echo_only_agent_run_commands() {
+    use kodama::agent::AgentSession;
+    let dir = TempDir::new("commands");
+    let client = MockClient::new(vec!["```echo\nrun 'touch made'\nfinish 'done'\n```"]);
+    let mut session = AgentSession::new(dir.0.clone(), client)
+        .echo_only()
+        .with_commands();
+    session
+        .run_turn("test", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+        .unwrap();
+    assert!(dir.0.join("made").exists());
+}
+
+#[test]
 fn echo_create_is_exclusive_and_confined() {
     let dir = TempDir::new("create");
     let (cfg, _) = make_echo_cfg(&dir, MockClient::new(vec![]));
@@ -791,7 +805,14 @@ fn acp_history_replays_before_load_and_continues_after_restart() {
     use kodama::stream::Streams;
     let dir = TempDir::new("history");
     let cwd = dir.0.to_str().unwrap();
-    let make = || Streams::new(&dir.0, "Kodama");
+    let agent = dir.0.join("scout");
+    fs::create_dir(&agent).unwrap();
+    fs::write(agent.join("agent.md"), "").unwrap();
+    fs::write(dir.0.join("a.md"), "secret text").unwrap();
+    let make = || {
+        let log = kodama::agent_log::AgentLog::open(&agent, "zed").unwrap();
+        Streams::new(&dir.0, "Kodama").with_agent(log)
+    };
     let mut store = make();
     let sid = store.reserve(cwd).unwrap();
     let prompt = "remember Ω\n\n## Assistant\n\nliteral";
@@ -817,7 +838,7 @@ fn acp_history_replays_before_load_and_continues_after_restart() {
             .unwrap()
             .is_empty()
     );
-    let mock = MockClient::new(vec!["```echo\nfinish 'continued'\n```"]);
+    let mock = MockClient::new(vec!["```echo\npin 'a.md'\nfinish 'continued'\n```"]);
     let requests = [
         json!({"id":1,"method":"initialize","params":{"protocolVersion":1}}),
         json!({"id":2,"method":"session/list","params":{"cwd":cwd}}),
@@ -857,6 +878,14 @@ fn acp_history_replays_before_load_and_continues_after_restart() {
     let history = make().load(&sid, cwd).unwrap();
     assert_eq!(history.len(), 2);
     assert!(history[1].answer.contains("continued"));
+    // The agent's folder says what it holds, without the text itself.
+    let view = fs::read_to_string(agent.join("view.json")).unwrap();
+    assert!(!view.contains("secret text"), "{view}");
+    let view: Value = serde_json::from_str(&view).unwrap();
+    assert_eq!(view["turn"], format!("{sid}:4"));
+    assert_eq!(view["nodes"][0]["path"], "a.md");
+    assert_eq!(view["nodes"][0]["state"], "pinned");
+    assert!(view["tokens"]["total"].as_u64() > view["nodes"][0]["tokens"].as_u64());
 }
 
 #[test]

@@ -1,12 +1,14 @@
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use kodama::acp;
+use kodama::agent::{AgentSession, LoopEvent, StopReason};
 use kodama::budget::{Budget, HARD_SPEND_CAP_USD};
+use kodama::echo::ToolEvent;
 use kodama::together::{
-    DEFAULT_BASE_URL, DEFAULT_MODEL, SecretKey, TogetherClient, TogetherConfig,
+    ChatClient, DEFAULT_BASE_URL, DEFAULT_MODEL, SecretKey, TogetherClient, TogetherConfig,
 };
 
 fn main() -> ExitCode {
@@ -51,6 +53,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("run") => run_task(&args[1..]).unwrap_or_else(|err| {
+            eprintln!("[kodama] error: {err}");
+            ExitCode::FAILURE
+        }),
         Some("nexus") if args.len() == 1 => kodama::nexus::run(),
         _ => {
             eprintln!("Unknown arguments. Use `kodama --help` for usage.");
@@ -66,7 +72,10 @@ fn print_usage() {
          Usage:\n\
            kodama --version\n\
            kodama render --root DIR --view FILE\n\
-           kodama acp [--echo-only | --no-tools] [--model <id>] [--key-file <path>] [--base-url <url>] [--max-usd <amount>]\n\
+           kodama run [--root DIR] [--no-commands] [OPTIONS] TASK\n\
+           kodama acp [--echo-only | --no-tools] [OPTIONS]\n\
+         \n\
+         Options: [--model <id>] [--key-file <path>] [--base-url <url>] [--max-usd <amount>]\n\
          \n\
          Notes:\n\
            Default model: {DEFAULT_MODEL}\n\
@@ -75,76 +84,152 @@ fn print_usage() {
     );
 }
 
-fn run_acp(args: &[String]) -> Result<(), String> {
-    let mut model = std::env::var("KODAMA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
-    let mut base_url =
-        std::env::var("KODAMA_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
-    let mut key_file: Option<PathBuf> = None;
-    let mut echo_only = false;
-    let mut chat_only = false;
-    let mut max_usd = HARD_SPEND_CAP_USD;
+/// Which model to use and how much it may spend.
+struct Options {
+    model: String,
+    base_url: String,
+    key_file: Option<PathBuf>,
+    max_usd: f64,
+}
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--echo-only" => echo_only = true,
-            "--no-tools" => chat_only = true,
-            "--model" => {
-                i += 1;
-                model = args
-                    .get(i)
-                    .ok_or_else(|| "--model requires a value".to_string())?
-                    .clone();
-            }
-            "--base-url" => {
-                i += 1;
-                base_url = args
-                    .get(i)
-                    .ok_or_else(|| "--base-url requires a value".to_string())?
-                    .clone();
-            }
-            "--key-file" => {
-                i += 1;
-                let p = args
-                    .get(i)
-                    .ok_or_else(|| "--key-file requires a value".to_string())?;
-                key_file = Some(PathBuf::from(p));
-            }
-            "--max-usd" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "--max-usd requires a value".to_string())?;
-                max_usd = raw
-                    .parse::<f64>()
-                    .map_err(|e| format!("invalid --max-usd value '{raw}': {e}"))?;
-            }
-            other => return Err(format!("unknown acp flag: {other}")),
+impl Options {
+    fn new() -> Self {
+        Self {
+            model: std::env::var("KODAMA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
+            base_url: std::env::var("KODAMA_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into()),
+            key_file: None,
+            max_usd: HARD_SPEND_CAP_USD,
         }
-        i += 1;
     }
 
-    let key_path = match key_file {
-        Some(p) => p,
-        None => SecretKey::default_path()?,
-    };
-    let api_key = SecretKey::from_file(&key_path)?;
-    let budget = Budget::new(max_usd);
+    /// Take one flag and its value. Returns whether it was one of these.
+    fn take(&mut self, flag: &str, rest: &mut std::slice::Iter<String>) -> Result<bool, String> {
+        let mut value = || {
+            rest.next()
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        match flag {
+            "--model" => self.model = value()?,
+            "--base-url" => self.base_url = value()?,
+            "--key-file" => self.key_file = Some(value()?.into()),
+            "--max-usd" => {
+                let raw = value()?;
+                self.max_usd = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --max-usd value '{raw}': {e}"))?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
 
+    fn client(self) -> Result<Arc<TogetherClient>, String> {
+        let key_path = match self.key_file {
+            Some(path) => path,
+            None => SecretKey::default_path()?,
+        };
+        Ok(Arc::new(TogetherClient::new(TogetherConfig {
+            base_url: self.base_url,
+            model: self.model,
+            api_key: SecretKey::from_file(&key_path)?,
+            budget: Budget::new(self.max_usd),
+            max_tokens: None,
+            temperature: Some(0.2),
+        })))
+    }
+}
+
+/// Do one task without a person and print the answer. Actions go to stderr.
+fn run_task(args: &[String]) -> Result<ExitCode, String> {
+    let mut options = Options::new();
+    let mut root = PathBuf::from(".");
+    let mut commands = true;
+    let mut task = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--root" => root = rest.next().ok_or("--root requires a value")?.into(),
+            "--no-commands" => commands = false,
+            flag if flag.starts_with("--") => {
+                if !options.take(flag, &mut rest)? {
+                    return Err(format!("unknown run flag: {flag}"));
+                }
+            }
+            text if task.is_none() => task = Some(text.to_string()),
+            _ => return Err("give the task as one quoted argument".into()),
+        }
+    }
+    let mut task = task.ok_or("give a task, or - to read it from standard input")?;
+    if task == "-" {
+        task = io::read_to_string(io::stdin()).map_err(|e| e.to_string())?;
+    }
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let client = options.client()?;
+    let mut agent = AgentSession::new(root, client.clone());
+    if let Some(path) = std::env::var_os("KODAMA_POLICY").filter(|p| !p.is_empty()) {
+        // Nobody can approve anything here, so a rule that asks refuses.
+        let policy = kodama::policy::Policy::load(std::path::Path::new(&path));
+        agent = agent.with_tools(Arc::new(
+            kodama::tools::Tools::default().with_policy(policy, None),
+        ));
+    }
+    agent = agent.echo_only();
+    if commands {
+        agent = agent.with_commands();
+    }
+    let jobs = agent.jobs();
+    let show = Arc::new(|event| match event {
+        LoopEvent::TextChunk(text) => {
+            print!("{text}");
+            let _ = io::stdout().flush();
+        }
+        LoopEvent::Tool(ToolEvent::Start { title, .. }) => eprintln!("[kodama] {title}"),
+        LoopEvent::Tool(ToolEvent::Progress(text)) => eprintln!("[kodama] {text}"),
+        LoopEvent::Tool(ToolEvent::Finish {
+            ok: false, output, ..
+        }) => eprintln!("[kodama] failed: {}", output.lines().next().unwrap_or("")),
+        _ => {}
+    });
+    let stop = agent.run_turn(&task, Arc::default(), show)?;
+    println!();
+    let running = jobs.running();
+    if running > 0 {
+        eprintln!("[kodama] stopped {running} background jobs that were still running");
+    }
+    let spent = client.budget().snapshot().spent_usd;
+    eprintln!("[kodama] {}, ${spent:.6}", stop.as_acp_str());
+    Ok(if stop == StopReason::EndTurn {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn run_acp(args: &[String]) -> Result<(), String> {
+    let mut options = Options::new();
+    let mut echo_only = false;
+    let mut chat_only = false;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--echo-only" => echo_only = true,
+            "--no-tools" => chat_only = true,
+            flag => {
+                if !options.take(flag, &mut rest)? {
+                    return Err(format!("unknown acp flag: {flag}"));
+                }
+            }
+        }
+    }
+    let client = options.client()?;
     eprintln!(
         "[kodama] ACP v1 server ready (model={}, cap=${:.2})",
-        model,
-        budget.snapshot().cap_usd
+        client.model(),
+        client.budget().snapshot().cap_usd
     );
-
-    let client = Arc::new(TogetherClient::new(TogetherConfig {
-        base_url,
-        model,
-        api_key,
-        budget,
-        max_tokens: None,
-        temperature: Some(0.2),
-    }));
 
     let stdin = BufReader::new(io::stdin());
     let stdout = io::stdout();

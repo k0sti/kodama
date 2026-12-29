@@ -526,9 +526,7 @@ pub(crate) fn execute(
     {
         let prelude = koto.prelude();
         let mut builtins = prelude.data_mut();
-        // A helper only gets `run` from an agent that has it.
-        let helper = rights.depth > 0;
-        if !rights.run || limited && host.is_none() && !helper {
+        if !rights.runs(limited, host.is_some()) {
             builtins.shift_remove("run");
             builtins.shift_remove("start_run");
         }

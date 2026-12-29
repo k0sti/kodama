@@ -21,6 +21,15 @@ pub(crate) struct Rights {
     pub run: bool,
     pub spawn: bool,
     pub depth: usize,
+    /// Run commands even when Echo is the only way to act and there is no host.
+    pub shell: bool,
+}
+
+impl Rights {
+    /// Whether `run` works. A helper only has it from an agent that does.
+    pub fn runs(&self, limited: bool, hosted: bool) -> bool {
+        self.run && (!limited || hosted || self.shell || self.depth > 0)
+    }
 }
 
 impl Default for Rights {
@@ -30,6 +39,7 @@ impl Default for Rights {
             run: true,
             spawn: true,
             depth: 0,
+            shell: false,
         }
     }
 }
@@ -350,13 +360,14 @@ fn spawn(
             state.limited,
         )
     };
-    let runs = rights.run && (!limited || tools.as_ref().is_some_and(|t| t.host().is_some()));
+    let runs = rights.runs(limited, tools.as_ref().is_some_and(|t| t.host().is_some()));
 
     let mut given = Rights {
         write: false,
         run: false,
         spawn: false,
         depth: rights.depth + 1,
+        shell: false,
     };
     let mut paths = Vec::new();
     for right in list("can")? {

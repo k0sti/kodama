@@ -111,6 +111,25 @@ The CLI reads the API key from `$KODAMA_TOGETHER_KEY_FILE`,
 `~/.config/kodama/secrets/together-api-key`. The prototype CLI checks the
 running spend before each request and accounts for usage afterwards.
 
+### One task from the command line
+
+```sh
+kodama run --root ~/project --max-usd 0.10 "Find why the parser test fails and fix it"
+```
+
+It works without a person, prints the answer to standard output and lists its
+actions on standard error. It may run commands with your own access. Use
+`--no-commands` to leave them out, or a [rules file](#a-persons-rules). A rule
+that asks for approval refuses here. The exit status is 0 only when the agent
+finished. Use `-` as the task to read it from standard input.
+
+### Chat without tools
+
+`kodama acp --no-tools` answers in plain text and runs nothing. Each prompt can
+carry `_meta.budget_usd`, at most $0.015, and the result reports the exact cost
+in `_meta`. `kodama nexus` runs one turn in an isolated worker for a parent that
+makes the model calls and tool calls itself. See [nexus/README.md](nexus/README.md).
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the short development loop and DCO
 sign-off requirements.
 
@@ -132,7 +151,9 @@ messages, reopen the thread before sending to refresh its history.
 Set `KODAMA_AGENT_DIR` as well to a registered Kota agent's folder
 (`agents/<name>/`, containing `agent.md`) to also record each turn in that
 agent's shared stream: `events.jsonl`, one JSON object per line, and a
-readable `stream.md`. Kota's web UI writes the same files, so every client of
+readable `stream.md`. `view.json` shows what the agent holds in its context
+now: paths, sizes, background work and spending, never contents. ACP clients
+get the same as `_kodama/view` messages. Kota's web UI writes the same files, so every client of
 the agent shares one history. A reader's cursor is the number of complete
 lines it has read.
 
@@ -215,6 +236,50 @@ messages on its next model call. Use `ms = inbox()` to consume them, then
 limited to 1024 bytes each and eight pending per recipient. An idle peer
 needs a turn before it can answer.
 
+Agents with a folder of their own (`KODAMA_AGENT_DIR`) also reach each other
+through files, so it works between processes and synced machines. A message is
+a Markdown file in `agents/<name>/inbox/` with `from`, `sent` and `reply_to`
+fields. Reading it with `inbox()` moves it to `inbox/read/`.
+
+## Background work
+
+```text
+h = start 'tools/mcp/web/fetch_page', {url: '...'}   # returns 'scratch/0001-…'
+t = start_run 'cargo test'
+r = wait h                                           # r.ok, r.status, r.text, r.path
+first = race [h, t]
+cancel t
+```
+
+`start`, `start_run`, `start_ask` and `spawn` return at once. The result
+becomes a scratch node that `open` can show whole or in parts:
+`scratch/0001-fetch-page#L1-50`, or `#/items/0` for JSON. A result that ends
+after the script is announced by itself. At most eight jobs run at a time.
+Cancelling a turn or closing the session stops them.
+
+Set `KODAMA_SCRATCH_DIR` together with `KODAMA_STREAM_DIR` to keep results with
+the saved session. Work that was cut off by a restart is marked `interrupted`
+and never repeated by itself.
+
+## Helper agents
+
+```text
+h = spawn 'List every caller of parse_view', {view: ['src/context.rs'], budget: 0.05, kind: 'search'}
+r = wait h
+judge h, r.ok, 'complete list'
+```
+
+A helper has its own context and sees only its goal and view. It can only read
+unless it gets `can: ['write', 'run', 'spawn']` or tool paths, and never more
+than its boss has. Its budget is part of the boss's budget. `again h, 'task'`
+continues it. `judge` adds to `agents/track-record.md`, which shows how each
+model did on each kind of task. A model named `local/NAME` runs on an
+OpenAI-style server at `KODAMA_LOCAL_URL` (Ollama's address by default), costs
+nothing and never receives the provider's key.
+
+`ask 'question'` is a single model call without context, and
+`ask_as 'question', {ok: 'bool', files: ['text']}` returns exactly those fields.
+
 ## Failed scripts
 
 Echo checks a script before it runs. A call to a name that is not defined
@@ -226,14 +291,14 @@ whole script succeeds. Use `batch` for edits that belong together.
 
 ## MCP tools
 
-`kodama acp` offers the agent the stdio [MCP](https://modelcontextprotocol.io)
+`kodama acp` offers the agent the stdio and HTTP [MCP](https://modelcontextprotocol.io)
 servers that the editor sends in `session/new` or `session/load`. A server
 starts when the agent first looks at it and stops with Kodama. It runs with
 Kodama's own access to the machine, outside Echo's workspace limits.
 
 Every call asks for permission in the editor and shows the exact input.
 You can allow it once, allow that tool for the session, or reject it. No
-answer within 110 seconds counts as a rejection. HTTP servers are skipped.
+answer within 110 seconds counts as a rejection.
 
 Embedders get this with `acp::serve_with_mcp`. The other `serve` functions
 ignore the client's servers. A host can also mount a running server and
@@ -248,11 +313,26 @@ let session = session.with_tools(Arc::new(tools));
 The prompt holds one line per server. `open 'tools/mcp/web'` lists its
 allowed tools and `open 'tools/mcp/web/fetch_page'` shows the input
 schema. `call 'tools/mcp/web/fetch_page', {url: '...'}` returns the text
-of the result, up to 32 KiB. The script waits for the result. Cancelling
+of the result. A longer one stays in a scratch node that opens in parts.
+Cancelling
 the turn or reaching the timeout stops the wait, but the server may still
 have acted. Activity events show the tool path and leave out inputs and
 results. Kodama speaks MCP 2026-07-28 and falls back to the `initialize`
-handshake for older servers. It supports text results only.
+handshake for older servers. Resources and prompts are nodes too, under
+`tools/mcp/web/resources/` and `tools/mcp/web/prompts/`. Results are text only.
+
+### A person's rules
+
+Set `KODAMA_POLICY` to a YAML file outside the agent's reach:
+
+```yaml
+kota: allow              # a whole server or tool set
+kota/send_mail: confirm  # one tool
+run: deny                # shell commands
+default: confirm         # everything else
+```
+
+A file that can't be read or understood blocks every outside action.
 
 ## Acting outside a sandbox
 

@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use serde_json::{Value, json};
+
 use crate::budget::BudgetSnapshot;
 use crate::echo::background::{self, Rights};
 use crate::echo::{EchoConfig, Found, ToolEvent, ToolSink, Workspace, execute, parse_reply};
@@ -31,6 +33,8 @@ impl StopReason {
 
 #[derive(Debug, Clone)]
 pub enum LoopEvent {
+    /// What is in the context before each model call and after the turn.
+    View(Value),
     Round {
         number: usize,
         limit: usize,
@@ -137,6 +141,13 @@ impl AgentSession {
         self
     }
 
+    /// Let an Echo-only agent run commands itself, with this process's access.
+    pub fn with_commands(mut self) -> Self {
+        self.workspace.lock().unwrap().rights.shell = true;
+        self.set_prompt();
+        self
+    }
+
     /// Give the agent the host's mounted tools. They last the whole session.
     pub fn with_tools(mut self, tools: Arc<crate::tools::Tools>) -> Self {
         self.workspace.lock().unwrap().tools = Some(tools);
@@ -155,9 +166,8 @@ impl AgentSession {
             prompt.push_str(&tools.prompt());
         }
         let mut rights = state.rights.clone();
-        rights.run &= !self.strict
-            || rights.depth > 0
-            || state.tools.as_ref().is_some_and(|t| t.host().is_some());
+        let hosted = state.tools.as_ref().is_some_and(|t| t.host().is_some());
+        rights.run = rights.runs(self.strict, hosted);
         prompt.push_str(&background::prompt(
             &rights,
             state.tools.as_ref().is_some_and(|t| !t.is_empty()),
@@ -169,6 +179,43 @@ impl AgentSession {
 
     pub fn view(&self) -> crate::context::View {
         self.workspace.lock().unwrap().view.clone()
+    }
+
+    /// What the agent holds in its context now, for a person to look at. It has
+    /// paths and sizes but no contents.
+    pub fn snapshot(&self) -> Value {
+        let tokens = |bytes: usize| bytes.div_ceil(4);
+        let state = self.workspace.lock().unwrap();
+        let (trigger, target) = state.fading.limits();
+        let nodes: Vec<_> = if self.strict {
+            state
+                .fading
+                .nodes()
+                .map(|(path, how, len)| json!({"path":path,"state":how,"tokens":tokens(len)}))
+                .collect()
+        } else {
+            let open = state.view.open.iter().map(|n| (&n.path, "open"));
+            let pinned = state.view.pinned.iter().map(|p| (p, "pinned"));
+            pinned
+                .chain(open)
+                .map(|(path, how)| json!({"path":path,"state":how}))
+                .collect()
+        };
+        let total: usize = self.messages.iter().map(|m| m.content.len()).sum();
+        let budget = self.client.budget().snapshot();
+        json!({
+            "model": self.client.model(),
+            "nodes": nodes,
+            "jobs": state.jobs.brief(),
+            "tokens": {
+                "instructions": tokens(self.messages[0].content.len()),
+                "total": tokens(total + self.rebuilt.len()),
+                "trigger": tokens(trigger),
+                "target": tokens(target),
+            },
+            "rebuilds": state.fading.rebuilds(),
+            "budget": {"spent_usd": budget.spent_usd, "cap_usd": budget.cap_usd},
+        })
     }
 
     pub fn with_max_rounds(mut self, max_rounds: usize) -> Self {
@@ -338,6 +385,7 @@ impl AgentSession {
             (state.jobs.clone(), state.relay_events.clone())
         };
         let events = sink.clone();
+        let show = sink.clone();
         relay
             .lock()
             .unwrap()
@@ -347,6 +395,7 @@ impl AgentSession {
             jobs.cancel_all();
         }
         relay.lock().unwrap().stop();
+        show(LoopEvent::View(self.snapshot()));
         result
     }
 
@@ -397,6 +446,7 @@ impl AgentSession {
             if self.strict {
                 self.compact()?;
             }
+            sink(LoopEvent::View(self.snapshot()));
             let stream_sink = sink.clone();
             let strict = self.strict;
             let mut on_chat_event = move |ev: ChatEvent| match ev {

@@ -54,6 +54,21 @@ impl Context {
         self.reads = expected_reads;
         self
     }
+    /// Every node in the context: its path, how much of it is left, and its size.
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = (&str, &'static str, usize)> {
+        self.nodes.iter().map(|n| {
+            let state = match n.age {
+                _ if n.pinned => "pinned",
+                0 => "open",
+                1 => "excerpt",
+                _ => "faded",
+            };
+            (n.path.as_str(), state, n.text.len())
+        })
+    }
+    pub(crate) fn limits(&self) -> (usize, usize) {
+        (self.trigger, self.target)
+    }
     pub fn rebuilds(&self) -> usize {
         self.rebuilds
     }

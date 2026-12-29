@@ -17,8 +17,13 @@ Keep the project slim, measure early and keep the build/test loop short.
 | M6 — Scouts + delegation | A parent agent spawns local scouts with goals and budgets, opens their result views and records their track record. |
 | M7 — Kota host | Kodama runs as a Kota runtime: mounts follow space access, Kota operations use files and tool lines, each agent has its own connection and the agent UI shows its context tree. |
 
+| M8 — Advanced Echo | Echo has a richer standard library, handles for background work, typed questions and one budget shared by helpers. |
+| M9 — Kodama in Kide | Kodama is developed and merged in a Kide folder, with a one-way mirror to GitHub. |
+| M10 — Shared agent space | Two people with attached agents edit a personal and a shared space over Kide, including offline conflicts, roles and optional signatures. |
+
 Order: M0 → M1 → M2 → M3. M4 and M5 can proceed in parallel after M3;
-both feed M6, followed by M7.
+both feed M6, followed by M7. M0 to M6 and M8 are built. M7 is built on
+Kodama's side. M9 and M10 depend on Kide.
 
 ## Later
 

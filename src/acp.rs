@@ -544,6 +544,21 @@ fn serve_sessions<R: BufRead, W: Write + Send + 'static>(
                         if !tools.is_empty() || tools.has_policy() {
                             agent = agent.with_tools(Arc::new(tools));
                         }
+                        // Results of background work outlive this process, in the
+                        // session's own folder. Only saved sessions have lasting IDs.
+                        if writer.history.is_some()
+                            && let Some(dir) = std::env::var_os("KODAMA_SCRATCH_DIR")
+                            && !dir.is_empty()
+                        {
+                            agent = match agent.with_scratch(&PathBuf::from(dir).join(&session_id))
+                            {
+                                Ok(agent) => agent,
+                                Err(e) => {
+                                    writer.send_error(id, -32603, e);
+                                    continue;
+                                }
+                            };
+                        }
                         if let Some((trigger, target)) = limits {
                             agent = agent
                                 .with_context_budget(trigger, target)
@@ -758,6 +773,11 @@ fn emit_loop_event(
     activity: &mut Activity,
 ) {
     match event {
+        // An extension message: clients that don't know it ignore it.
+        LoopEvent::View(mut view) => {
+            view["sessionId"] = json!(session_id);
+            writer.send(&json!({"jsonrpc":"2.0","method":"_kodama/view","params":view}));
+        }
         LoopEvent::Round { number, limit } => activity.round(writer, session_id, number, limit),
         LoopEvent::Retry(reason) => activity.retry(writer, session_id, reason),
         LoopEvent::Tool(ToolEvent::Progress(text)) => activity.progress(writer, session_id, &text),
