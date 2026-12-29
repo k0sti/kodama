@@ -2,16 +2,24 @@ use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::budget::{Budget, BudgetExceeded, BudgetSnapshot, Usage};
+use crate::budget::{
+    Budget, BudgetExceeded, BudgetSnapshot, Hold, LOCAL_PREFIX, ModelPricing, Usage,
+};
 
 pub const DEFAULT_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
 pub const DEFAULT_BASE_URL: &str = "https://api.together.xyz/v1";
+/// Where `local/MODEL` names go, unless `KODAMA_LOCAL_URL` says otherwise.
+pub const DEFAULT_LOCAL_URL: &str = "http://localhost:11434/v1";
+/// The most one reply may cost in tokens when the caller sets no limit.
+const MAX_REPLY_TOKENS: u32 = 16 * 1024;
+/// A shorter reply can't hold a useful script.
+const MIN_REPLY_TOKENS: f64 = 256.0;
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_048_576;
 
 static INIT_CRYPTO: Once = Once::new();
@@ -167,6 +175,11 @@ pub trait ChatClient: Send + Sync {
     fn model(&self) -> &str;
     fn context_window(&self) -> u64;
     fn budget(&self) -> &Budget;
+
+    /// A client for a helper agent, with its own budget and maybe another model.
+    fn child(&self, _budget: Budget, _model: Option<&str>) -> Result<Arc<dyn ChatClient>, String> {
+        Err("this host offers no helper agents".into())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +218,40 @@ impl TogetherClient {
             reasoning_enabled: None,
             agent: ureq::Agent::new_with_config(agent_config),
         }
+    }
+
+    /// Set aside the most this request can cost and return its reply limit.
+    fn reserve(&self, messages: &[ChatMessage]) -> Result<(Hold, u32), BudgetExceeded> {
+        let budget = &self.config.budget;
+        let price = ModelPricing::for_model(&self.config.model);
+        // A token is at least one byte. The rest covers the chat template.
+        let input = messages.iter().fold(1024, |total, message| {
+            total + 128 + message.role.len() + message.content.len()
+        });
+        let input = input as f64 * price.input_per_million / 1e6;
+        let limit = self.config.max_tokens.unwrap_or(MAX_REPLY_TOKENS);
+        let per_token = price.output_per_million / 1e6;
+        let affordable = if per_token > 0.0 {
+            ((budget.available() - input) / per_token + 1e-6).floor()
+        } else {
+            f64::from(limit)
+        };
+        let wanted = MIN_REPLY_TOKENS.min(f64::from(limit));
+        let tokens = affordable.clamp(wanted, f64::from(limit).max(wanted));
+        let hold = budget.hold(input + tokens * per_token)?;
+        Ok((hold, tokens as u32))
+    }
+
+    /// Account for a request that ended without a usage report. The provider
+    /// may still bill it, so count what was sent and received so far.
+    fn estimate(&self, messages: &[ChatMessage], received: usize) {
+        let sent: usize = messages.iter().map(|m| m.content.len()).sum();
+        let usage = Usage {
+            prompt_tokens: sent.div_ceil(4) as u64,
+            cached_tokens: 0,
+            completion_tokens: received.div_ceil(4) as u64,
+        };
+        let _ = self.config.budget.record(&self.config.model, usage);
     }
 }
 
@@ -315,6 +362,7 @@ impl ChatClient for TogetherClient {
             .budget
             .check_available()
             .map_err(ChatError::Budget)?;
+        let (_hold, max_tokens) = self.reserve(messages).map_err(ChatError::Budget)?;
 
         let url = format!(
             "{}/chat/completions",
@@ -324,13 +372,17 @@ impl ChatClient for TogetherClient {
             reasoning: self
                 .reasoning_enabled
                 .map(|enabled| ReasoningMode { enabled }),
-            model: &self.config.model,
+            model: self
+                .config
+                .model
+                .strip_prefix(LOCAL_PREFIX)
+                .unwrap_or(&self.config.model),
             messages,
             stream: true,
             stream_options: StreamOptions {
                 include_usage: true,
             },
-            max_tokens: self.config.max_tokens,
+            max_tokens: Some(max_tokens),
             temperature: self.config.temperature,
         };
         let body_json = serde_json::to_string(&payload)
@@ -376,10 +428,15 @@ impl ChatClient for TogetherClient {
                 if cancelled.load(Ordering::SeqCst) {
                     if usage.total_tokens() > 0 {
                         let _ = self.config.budget.record(&self.config.model, usage);
+                    } else {
+                        self.estimate(messages, text.len() + reasoning.len());
                     }
                     return Err(ChatError::Cancelled);
                 }
-                let line = line_res.map_err(|e| ChatError::Transport(e.to_string()))?;
+                let line = line_res.map_err(|e| {
+                    self.estimate(messages, text.len() + reasoning.len());
+                    ChatError::Transport(e.to_string())
+                })?;
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with(':') {
                     continue;
@@ -417,6 +474,7 @@ impl ChatClient for TogetherClient {
                 }
             }
             if !completed {
+                self.estimate(messages, text.len() + reasoning.len());
                 return Err(ChatError::Protocol("Incomplete provider response".into()));
             }
         } else {
@@ -472,6 +530,29 @@ impl ChatClient for TogetherClient {
     fn budget(&self) -> &Budget {
         &self.config.budget
     }
+
+    fn child(&self, budget: Budget, model: Option<&str>) -> Result<Arc<dyn ChatClient>, String> {
+        let mut config = self.config.clone();
+        config.budget = budget;
+        if let Some(model) = model
+            && model != config.model
+        {
+            if model.starts_with(LOCAL_PREFIX) {
+                config.base_url = std::env::var("KODAMA_LOCAL_URL")
+                    .unwrap_or_else(|_| DEFAULT_LOCAL_URL.to_string());
+                // The provider's key must never reach another server.
+                config.api_key = SecretKey("local".into());
+            } else if config.model.starts_with(LOCAL_PREFIX) {
+                return Err(format!("only local models are available, not '{model}'"));
+            } else if !ModelPricing::known(model) {
+                return Err(format!("the price of model '{model}' is not known"));
+            }
+            config.model = model.into();
+        }
+        let mut client = Self::new(config);
+        client.reasoning_enabled = self.reasoning_enabled;
+        Ok(Arc::new(client))
+    }
 }
 
 #[cfg(test)]
@@ -484,6 +565,47 @@ mod tests {
         let debug = format!("{key:?}");
         assert!(!debug.contains("super-secret"));
         assert!(debug.contains("REDACTED"));
+    }
+
+    fn client(cap: f64, model: &str) -> TogetherClient {
+        TogetherClient::new(TogetherConfig {
+            base_url: DEFAULT_BASE_URL.into(),
+            model: model.into(),
+            api_key: SecretKey("secret".into()),
+            budget: Budget::with_logging(cap, false),
+            max_tokens: None,
+            temperature: None,
+        })
+    }
+
+    #[test]
+    fn a_reply_is_limited_to_what_the_budget_can_pay() {
+        let messages = [ChatMessage::user("hello")];
+        let rich = client(1.0, DEFAULT_MODEL);
+        let (hold, tokens) = rich.reserve(&messages).unwrap();
+        assert_eq!(tokens, MAX_REPLY_TOKENS);
+        assert!(rich.budget().available() < 1.0);
+        drop(hold);
+        assert_eq!(rich.budget().available(), 1.0);
+        let (_hold, tokens) = client(0.002, DEFAULT_MODEL).reserve(&messages).unwrap();
+        assert!((1000..2000).contains(&tokens));
+        assert!(client(0.0005, DEFAULT_MODEL).reserve(&messages).is_err());
+    }
+
+    #[test]
+    fn a_local_helper_costs_nothing_and_never_gets_the_key() {
+        let main = client(1.0, DEFAULT_MODEL);
+        assert!(
+            main.child(main.budget().child(0.1), Some("unpriced"))
+                .is_err()
+        );
+        let mut config = main.config.clone();
+        config.model = "local/qwen".into();
+        let local = TogetherClient::new(config);
+        assert_eq!(local.reserve(&[]).unwrap().1, MAX_REPLY_TOKENS);
+        local.estimate(&[ChatMessage::user("text")], 100);
+        assert_eq!(local.budget().snapshot().spent_usd, 0.0);
+        assert!(local.child(Budget::new(0.1), Some(DEFAULT_MODEL)).is_err());
     }
 }
 

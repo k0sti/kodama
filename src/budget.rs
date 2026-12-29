@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 /// Hard spend cap enforced in code across all model calls (main loop and `ask`).
 pub const HARD_SPEND_CAP_USD: f64 = 1.00;
 
+pub const LOCAL_PREFIX: &str = "local/";
+
 /// Token pricing in USD per 1,000,000 tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelPricing {
@@ -20,9 +22,23 @@ impl ModelPricing {
         output_per_million: 1.20,
     };
 
+    /// Models on the person's own machine, named `local/MODEL`.
+    pub const LOCAL: Self = Self {
+        input_per_million: 0.0,
+        cached_input_per_million: 0.0,
+        output_per_million: 0.0,
+    };
+
+    /// Whether the price of a model is known, rather than assumed.
+    pub fn known(model: &str) -> bool {
+        model == crate::together::DEFAULT_MODEL
+            || Self::for_model(model) != Self::DEEPSEEK_V4_1_FLASH
+    }
+
     /// Returns known Together AI pricing for a model id, defaulting to DeepSeek V4.1 Flash.
     pub fn for_model(model: &str) -> Self {
         match model {
+            local if local.starts_with(LOCAL_PREFIX) => Self::LOCAL,
             "deepseek-ai/DeepSeek-V4.1-Flash-1214" => Self {
                 input_per_million: 0.24,
                 cached_input_per_million: 0.0048,
@@ -134,13 +150,33 @@ struct BudgetState {
     output_tokens: u64,
     last_context_tokens: u64,
     calls: u64,
+    /// Set aside for requests that are still running.
+    held_usd: f64,
 }
 
 /// Thread-safe shared spend tracker enforcing `HARD_SPEND_CAP_USD`.
+/// A child's spending also counts against every budget above it.
 #[derive(Debug, Clone)]
 pub struct Budget {
     state: Arc<Mutex<BudgetState>>,
+    parent: Option<Arc<Budget>>,
     log_to_stderr: bool,
+}
+
+/// Money set aside for one request. Dropping it releases what was not recorded.
+#[derive(Debug)]
+pub struct Hold {
+    budget: Budget,
+    amount: f64,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        for budget in self.budget.chain() {
+            let mut state = budget.state.lock().expect("budget mutex poisoned");
+            state.held_usd = (state.held_usd - self.amount).max(0.0);
+        }
+    }
 }
 
 impl Budget {
@@ -163,45 +199,89 @@ impl Budget {
                 output_tokens: 0,
                 last_context_tokens: 0,
                 calls: 0,
+                held_usd: 0.0,
             })),
+            parent: None,
             log_to_stderr,
         }
     }
 
-    pub fn check_available(&self) -> Result<BudgetSnapshot, BudgetExceeded> {
-        let snap = self.snapshot();
-        if snap.spent_usd >= snap.cap_usd {
-            Err(BudgetExceeded {
-                spent_usd: snap.spent_usd,
-                cap_usd: snap.cap_usd,
+    /// A budget that draws from this one. The cap is a limit, not a share set
+    /// aside: what a child leaves unspent stays available to the others.
+    pub fn child(&self, cap_usd: f64) -> Self {
+        let mut child = Self::with_logging(cap_usd, self.log_to_stderr);
+        child.parent = Some(Arc::new(self.clone()));
+        child
+    }
+
+    fn chain(&self) -> impl Iterator<Item = &Budget> {
+        std::iter::successors(Some(self), |budget| budget.parent.as_deref())
+    }
+
+    /// What can still be promised to a new request, here and in every parent.
+    pub fn available(&self) -> f64 {
+        self.chain()
+            .map(|budget| {
+                let state = budget.state.lock().expect("budget mutex poisoned");
+                state.cap_usd - state.spent_usd - state.held_usd
             })
-        } else {
-            Ok(snap)
+            .fold(f64::INFINITY, f64::min)
+            .max(0.0)
+    }
+
+    /// Set aside the most a request can cost, so that simultaneous requests
+    /// can't together exceed a cap.
+    pub fn hold(&self, amount: f64) -> Result<Hold, BudgetExceeded> {
+        // Children lock before their parents everywhere, so this can't deadlock.
+        let mut states: Vec<_> = self
+            .chain()
+            .map(|budget| budget.state.lock().expect("budget mutex poisoned"))
+            .collect();
+        if let Some(full) = states
+            .iter()
+            .find(|s| s.spent_usd + s.held_usd + amount > s.cap_usd + 1e-9)
+        {
+            return Err(BudgetExceeded {
+                spent_usd: full.spent_usd,
+                cap_usd: full.cap_usd,
+            });
         }
+        for state in &mut states {
+            state.held_usd += amount;
+        }
+        drop(states);
+        Ok(Hold {
+            budget: self.clone(),
+            amount,
+        })
+    }
+
+    pub fn check_available(&self) -> Result<BudgetSnapshot, BudgetExceeded> {
+        for budget in self.chain() {
+            let snap = budget.snapshot();
+            if !snap.ok() {
+                return Err(BudgetExceeded {
+                    spent_usd: snap.spent_usd,
+                    cap_usd: snap.cap_usd,
+                });
+            }
+        }
+        Ok(self.snapshot())
     }
 
     pub fn record(&self, model: &str, usage: Usage) -> CallRecord {
         let pricing = ModelPricing::for_model(model);
         let call_cost_usd = usage.cost_usd(pricing);
-        let mut state = self.state.lock().expect("budget mutex poisoned");
-        state.calls = state.calls.saturating_add(1);
-        state.input_tokens = state.input_tokens.saturating_add(usage.prompt_tokens);
-        state.cached_tokens = state.cached_tokens.saturating_add(usage.cached_tokens);
-        state.output_tokens = state.output_tokens.saturating_add(usage.completion_tokens);
-        state.last_context_tokens = usage.total_tokens();
-        state.spent_usd += call_cost_usd;
-
-        let snapshot = BudgetSnapshot {
-            spent_usd: state.spent_usd,
-            cap_usd: state.cap_usd,
-            remaining_usd: (state.cap_usd - state.spent_usd).max(0.0),
-            input_tokens: state.input_tokens,
-            cached_tokens: state.cached_tokens,
-            output_tokens: state.output_tokens,
-            last_context_tokens: state.last_context_tokens,
-            calls: state.calls,
-        };
-        drop(state);
+        for budget in self.chain() {
+            let mut state = budget.state.lock().expect("budget mutex poisoned");
+            state.calls = state.calls.saturating_add(1);
+            state.input_tokens = state.input_tokens.saturating_add(usage.prompt_tokens);
+            state.cached_tokens = state.cached_tokens.saturating_add(usage.cached_tokens);
+            state.output_tokens = state.output_tokens.saturating_add(usage.completion_tokens);
+            state.last_context_tokens = usage.total_tokens();
+            state.spent_usd += call_cost_usd;
+        }
+        let snapshot = self.snapshot();
 
         if self.log_to_stderr {
             eprintln!(
@@ -266,6 +346,45 @@ mod tests {
         assert!((rec.call_cost_usd - 0.001353).abs() < 1e-9);
         assert!(!rec.snapshot.ok());
         assert!(budget.check_available().is_err());
+    }
+
+    #[test]
+    fn children_share_one_pool_and_keep_their_own_cap() {
+        let parent = Budget::with_logging(0.010, false);
+        let (a, b) = (parent.child(0.008), parent.child(0.008));
+        let first = a.hold(0.006).unwrap();
+        // The parent has only 0.004 left to promise, whatever b's cap says.
+        assert!(b.hold(0.006).is_err());
+        assert!(a.hold(0.003).is_err());
+        assert!((b.available() - 0.004).abs() < 1e-9);
+        drop(first);
+        assert!(b.hold(0.006).is_ok());
+        let usage = Usage {
+            completion_tokens: 5_000,
+            ..Usage::default()
+        };
+        a.record("deepseek-ai/DeepSeek-V4.1-Flash", usage);
+        assert!((parent.snapshot().spent_usd - 0.006).abs() < 1e-9);
+        assert_eq!(b.snapshot().calls, 0);
+        assert!((b.available() - 0.004).abs() < 1e-9);
+    }
+
+    #[test]
+    fn simultaneous_holds_never_pass_the_cap() {
+        let parent = Budget::with_logging(0.010, false);
+        let held: Vec<_> = std::thread::scope(|scope| {
+            let tries: Vec<_> = (0..16)
+                .map(|_| {
+                    let child = parent.child(0.010);
+                    scope.spawn(move || child.hold(0.003).ok())
+                })
+                .collect();
+            tries
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect()
+        });
+        assert_eq!(held.len(), 3);
     }
 
     #[test]
