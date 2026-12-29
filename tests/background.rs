@@ -313,6 +313,26 @@ fn a_later_result_is_announced_once_and_opens_in_parts() {
 }
 
 #[test]
+fn a_new_turn_hears_what_is_still_running() {
+    let mut s = setup(
+        &[
+            "start 'tools/mcp/web/slow'\nfinish 'started'",
+            "print read 'scratch'\ncancel 'scratch/0001-slow'",
+        ],
+        0,
+        silent,
+    );
+    s.turn(None);
+    s.turn(None);
+    let told = s.told();
+    assert!(
+        told.contains("[Still running from before: scratch/0001-slow."),
+        "{told}"
+    );
+    assert!(told.contains("scratch/0001-slow  slow (running"), "{told}");
+}
+
+#[test]
 fn a_large_answer_is_kept_whole() {
     let mut s = setup(
         &[

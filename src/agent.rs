@@ -436,7 +436,9 @@ impl AgentSession {
 
             let news = {
                 let state = self.workspace.lock().unwrap();
-                (!state.relay).then(|| state.jobs.news()).flatten()
+                (!state.relay)
+                    .then(|| state.jobs.news(round == 0))
+                    .flatten()
             };
             if let Some(news) = news
                 && let Some(last) = self.messages.last_mut()

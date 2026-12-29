@@ -1476,7 +1476,12 @@ fn matching(text: &str, needle: &str) -> String {
 /// All of a stored result, when the path names one.
 fn stored(env: &BuiltinEnv, path: &str) -> Option<String> {
     let jobs = env.workspace.as_ref()?.lock().unwrap().jobs.clone();
-    jobs.get(path).ok().map(|job| job.text)
+    match jobs.get(path) {
+        Ok(job) if job.status != crate::jobs::Status::Running => Some(job.text),
+        // The list of results, or what a running job last said.
+        _ if !path.contains('#') => jobs.open(path)?.ok(),
+        _ => None,
+    }
 }
 
 fn unique(text: &str, needle: &str) -> Result<std::ops::Range<usize>, String> {
