@@ -9,6 +9,7 @@ pub mod context;
 pub mod echo;
 pub mod fading;
 mod frontmatter;
+pub mod jobs;
 pub mod mailbox;
 pub mod mcp;
 pub mod prompt;

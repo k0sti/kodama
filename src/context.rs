@@ -104,7 +104,7 @@ impl Node {
             }
             let source = fs::read_to_string(&target).map_err(|e| format!("{file}: {e}"))?;
             let text = match anchor {
-                Some(a) => section(&source, a, target.extension().and_then(|s| s.to_str()))
+                Some(a) => part(&source, a, target.extension().and_then(|s| s.to_str()))
                     .map_err(|e| format!("{}: {e}", self.path))?,
                 None => source.clone(),
             };
@@ -168,6 +168,48 @@ fn list(root: &Path, dir: &Path, depth: usize, rows: &mut Vec<String>) -> Result
         }
     }
     Ok(())
+}
+
+/// The part of a text an anchor names. JSON also opens by pointer: `#/items/0`.
+pub(crate) fn part(source: &str, anchor: &str, ext: Option<&str>) -> Result<String, String> {
+    if anchor.starts_with('/')
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(source)
+    {
+        let found = value
+            .pointer(anchor)
+            .ok_or_else(|| format!("no JSON value at {anchor}"))?;
+        return Ok(match found {
+            serde_json::Value::String(text) => text.clone(),
+            other => serde_json::to_string_pretty(other).map_err(|e| e.to_string())?,
+        });
+    }
+    section(source, anchor, ext)
+}
+
+/// A text that fits in one node, or its start and how to open the rest.
+pub(crate) fn outline(path: &str, text: &str) -> String {
+    const WHOLE: usize = 24 * 1024;
+    if text.len() <= WHOLE {
+        return text.into();
+    }
+    let head = &text[..text.floor_char_boundary(8 * 1024)];
+    let mut out = format!(
+        "{head}\n[First {} of {} bytes, {} lines. Open '{path}#L1-200' or search it with find_lines.",
+        head.len(),
+        text.len(),
+        text.lines().count()
+    );
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(map)) => {
+            let keys: Vec<_> = map.keys().take(40).map(|k| format!("#/{k}")).collect();
+            out.push_str(&format!(" JSON parts: {}", keys.join(" ")));
+        }
+        Ok(serde_json::Value::Array(items)) => {
+            out.push_str(&format!(" JSON parts: #/0 to #/{}", items.len() - 1));
+        }
+        _ => {}
+    }
+    out + "]"
 }
 
 fn section(source: &str, anchor: &str, ext: Option<&str>) -> Result<String, String> {

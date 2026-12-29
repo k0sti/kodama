@@ -540,14 +540,14 @@ fn echo_context_persists_across_turns_and_stale_edits_fail() {
 }
 
 #[test]
-fn echo_only_rejects_unseen_edits_and_disables_shell_and_helper_calls() {
+fn echo_only_rejects_unseen_edits_and_disables_the_shell() {
     use kodama::agent::{AgentSession, StopReason};
     let dir = TempDir::new("safe-actions");
     fs::write(dir.0.join("sample"), "initial").unwrap();
     let client = MockClient::new(vec![
         "```echo\nedit 'sample', 'initial', 'changed'\n```",
         "```echo\nrun 'touch forbidden'\n```",
-        "```echo\nask 'nested'\n```",
+        "```echo\nstart_run 'touch forbidden'\n```",
         "```echo\nfinish 'done'\n```",
     ]);
     let mut session = AgentSession::new(dir.0.clone(), client).echo_only();

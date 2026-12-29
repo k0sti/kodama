@@ -62,7 +62,7 @@ pub(super) fn check(
                 Some(member) => format!("'{name}.{member}' is not defined"),
                 None => format!("'{name}' is not defined"),
             }
-        } else if name == "call"
+        } else if matches!(name, "call" | "start")
             && let Some(tools) = tools
             && let Some(path) = first.and_then(|arg| literal(&ast, *arg))
             && let Err(problem) = tools.allowed(path, cancelled)

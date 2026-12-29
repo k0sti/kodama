@@ -1,4 +1,5 @@
 pub use batch::replace_files;
+pub(crate) mod background;
 mod batch;
 mod check;
 use crate::context::{Node, Selection, View};
@@ -19,12 +20,14 @@ use serde_json::{Value, json};
 use crate::together::{ChatClient, ChatError, ChatMessage};
 use crate::tools::RunResult;
 
-const MAX_READ_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_READ_BYTES: usize = 32 * 1024;
 const MAX_CMD_OUTPUT_BYTES: usize = 16 * 1024;
 const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SCRIPT_LIMIT: Duration = Duration::from_secs(180);
 /// A host's command may be a long build, and may first wait for approval.
 const HOST_SCRIPT_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// Time a script keeps for its other work when it waits for background work.
+const WAIT_MARGIN: Duration = Duration::from_secs(30);
 
 pub type ToolSink = Arc<dyn Fn(ToolEvent) + Send + Sync>;
 
@@ -255,8 +258,11 @@ pub(crate) struct Workspace {
     pub mail: Option<crate::mailbox::Mailbox>,
     pub relay: bool,
     pub tools: Option<Arc<crate::tools::Tools>>,
+    pub jobs: crate::jobs::Jobs,
+    pub rights: background::Rights,
+    pub relay_events: Arc<Mutex<crate::jobs::Relay>>,
     pub view: View,
-    versions: HashMap<PathBuf, String>,
+    pub versions: HashMap<PathBuf, String>,
     pub injected: String,
     pub fading: crate::fading::Context,
     pub done: bool,
@@ -268,7 +274,53 @@ impl Workspace {
     fn tools(&self) -> Option<Arc<crate::tools::Tools>> {
         self.tools.clone().filter(|_| !self.relay)
     }
+
+    /// Show a selection to the agent and remember which version it saw.
+    pub(crate) fn show(&mut self, path: &str, found: Found, pin: bool) {
+        // A saved view only holds paths that can be rendered from files.
+        if found.is_file {
+            self.view.select(path, pin);
+        }
+        let text = truncate_utf8(
+            &found.item.render(path, if pin { "pin" } else { "open" }),
+            MAX_READ_BYTES,
+        );
+        if self.limited {
+            let pinned = pin || found.is_file && self.view.pinned.iter().any(|id| id == path);
+            self.fading.open(path, &text, pinned);
+        }
+        self.injected.push_str(&text);
+        if let Some((path, source)) = found.item.snapshot {
+            self.versions.insert(path, source);
+        }
+    }
 }
+/// What a path names: a file, a tool or a stored result.
+pub(crate) struct Found {
+    item: Selection,
+    is_file: bool,
+}
+
+fn select(
+    env: &BuiltinEnv,
+    tools: Option<&crate::tools::Tools>,
+    jobs: &crate::jobs::Jobs,
+    path: &str,
+) -> Result<Found, String> {
+    let node = tools
+        .and_then(|tools| tools.open(path, &env.cancelled))
+        .or_else(|| jobs.open(path));
+    let is_file = node.is_none();
+    let item = match node {
+        Some(text) => Selection {
+            text: text?,
+            snapshot: None,
+        },
+        None => Node::new(path).load(&env.root)?,
+    };
+    Ok(Found { item, is_file })
+}
+
 pub(crate) type Output = Arc<dyn Fn(String) + Send + Sync>;
 
 #[derive(Clone)]
@@ -398,14 +450,15 @@ pub(crate) fn execute(
 
     let tools = workspace.as_ref().and_then(|s| s.lock().unwrap().tools());
     let host = tools.as_ref().and_then(|tools| tools.host());
+    let limit = if tools.as_ref().is_some_and(|tools| tools.hosted()) {
+        HOST_SCRIPT_LIMIT
+    } else {
+        DEFAULT_SCRIPT_LIMIT
+    };
 
     let settings = KotoSettings {
         vm_settings: KotoVmSettings {
-            execution_limit: Some(if host.is_some() {
-                HOST_SCRIPT_LIMIT
-            } else {
-                DEFAULT_SCRIPT_LIMIT
-            }),
+            execution_limit: Some(limit),
             stdout: make_ptr!(CaptureStream::new("echo_stdout", captured_stdout.clone())),
             stderr: make_ptr!(CaptureStream::new("echo_stderr", captured_stderr.clone())),
             ..KotoVmSettings::default()
@@ -436,10 +489,10 @@ pub(crate) fn execute(
         block_calls: block_calls.clone(),
     };
 
-    let limited = env
-        .workspace
-        .as_ref()
-        .is_some_and(|s| s.lock().unwrap().limited);
+    let (limited, rights, relay) = env.workspace.as_ref().map_or_else(Default::default, |s| {
+        let state = s.lock().unwrap();
+        (state.limited, state.rights.clone(), state.relay)
+    });
     let refused = |problem: String| EchoOutcome {
         stdout: String::new(),
         return_value: None,
@@ -462,14 +515,28 @@ pub(crate) fn execute(
             koto.prelude().insert(name.as_str(), set);
         }
     }
+    if let Some(workspace) = &env.workspace {
+        let until = Instant::now() + limit - WAIT_MARGIN;
+        background::register(koto.prelude(), &env, workspace, until);
+    }
     register_builtins(koto.prelude(), env, file);
-    if limited {
+    {
         let prelude = koto.prelude();
         let mut builtins = prelude.data_mut();
-        if host.is_none() {
+        // A helper only gets `run` from an agent that has it.
+        let helper = rights.depth > 0;
+        if !rights.run || limited && host.is_none() && !helper {
             builtins.shift_remove("run");
+            builtins.shift_remove("start_run");
         }
-        builtins.shift_remove("ask");
+        if relay {
+            builtins.shift_remove("ask");
+        }
+        if !rights.write {
+            for name in background::WRITERS {
+                builtins.shift_remove(name);
+            }
+        }
     }
 
     let prelude = koto.prelude().clone();
@@ -674,12 +741,40 @@ fn perform(
     title: &str,
     args: Value,
 ) -> koto::runtime::Result<KValue> {
+    match act(env, tools, path, title, &args) {
+        Ok(text) if text.len() > MAX_READ_BYTES => {
+            // Too much for one answer, so all of it stays as a node.
+            let jobs = env
+                .workspace
+                .as_ref()
+                .map(|s| s.lock().unwrap().jobs.clone());
+            Ok(KValue::Str(match jobs {
+                Some(jobs) => {
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    let node = jobs.keep(name, &Ok(text));
+                    let kept = jobs.get(&node).map_err(koto::runtime::Error::from)?;
+                    crate::context::outline(&node, &kept.text).into()
+                }
+                None => truncate_utf8(&text, MAX_READ_BYTES).into(),
+            }))
+        }
+        Ok(text) => Ok(KValue::Str(text.into())),
+        Err(error) => Err(truncate_utf8(&error, MAX_READ_BYTES).into()),
+    }
+}
+
+/// Make one call, with its activity events and the approval it may need.
+fn act(
+    env: &BuiltinEnv,
+    tools: &crate::tools::Tools,
+    path: &str,
+    title: &str,
+    args: &Value,
+) -> Result<String, String> {
     if args.to_string().len() > MAX_READ_BYTES {
         return Err("call inputs exceed 32 KiB".into());
     }
-    let action = tools
-        .prepare(path, &args, &env.cancelled)
-        .map_err(koto::runtime::Error::from)?;
+    let action = tools.prepare(path, args, &env.cancelled)?;
     let id = env.next_call_id();
     // Inputs and results can be private, so activity shows only the path.
     (env.on_tool)(ToolEvent::Start {
@@ -693,12 +788,12 @@ fn perform(
     let ask = crate::tools::Ask {
         call_id: &id,
         path,
-        input: &args,
+        input: args,
     };
     let result = action.approve(&ask, &env.cancelled).and_then(|()| {
         // Noted first, because a failed or timed out call may still have acted.
         env.effects.push(format!("called {path}"));
-        action.run(&id, &args, &env.cancelled)
+        action.run(&id, args, &env.cancelled)
     });
     (env.on_tool)(ToolEvent::Finish {
         id,
@@ -709,10 +804,7 @@ fn perform(
         },
         diff: None,
     });
-    match result {
-        Ok(text) => Ok(KValue::Str(truncate_utf8(&text, MAX_READ_BYTES).into())),
-        Err(error) => Err(truncate_utf8(&error, MAX_READ_BYTES).into()),
-    }
+    result
 }
 
 fn to_json(value: &KValue, depth: usize) -> koto::runtime::Result<Value> {
@@ -885,22 +977,18 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                             path: Some(arg.into()),
                             raw_input: json!({"path":arg}),
                         });
-                        let node = tools.as_ref().and_then(|tools| tools.open(arg, &env.cancelled));
-                        let is_file = node.is_none();
-                        let loaded = match node {
-                            Some(text) => text.map(|text| Selection { text, snapshot: None }),
-                            None => Node::new(arg).load(&env.root),
-                        };
-                        let selection = loaded.and_then(|item|{
+                        let jobs = workspace.lock().unwrap().jobs.clone();
+                        let loaded = select(&env, tools.as_deref(), &jobs, arg);
+                        let selection = loaded.and_then(|found| {
                             let state=workspace.lock().unwrap();
                             if state.limited && (action=="pin" || state.view.pinned.iter().any(|id|id==arg))
-                                && !state.fading.pin_fits(arg,item.render(arg,action).len()){
+                                && !state.fading.pin_fits(arg,found.item.render(arg,action).len()){
                                 return Err("Pinned context exceeds 48 KiB. Close a pin or pin a shorter range.".into())
                             }
-                            Ok(item)
+                            Ok(found)
                         });
                         let note = match &selection {
-                            Ok(item) => format!("opened {} bytes", item.text.len()),
+                            Ok(found) => format!("opened {} bytes", found.item.text.len()),
                             Err(e) => e.clone(),
                         };
                         (env.on_tool)(ToolEvent::Finish {
@@ -910,27 +998,9 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                             diff: None,
                         });
                         let selection = selection.map_err(koto::runtime::Error::from)?;
-                        let mut state = workspace.lock().unwrap();
-                        // A saved view only holds paths that can be rendered from files.
-                        if is_file {
-                            state.view.select(arg, action == "pin");
-                        }
-                        let text = truncate_utf8(&selection.render(arg, action), MAX_READ_BYTES);
-                        if state.limited {
-                            let pinned = if is_file {
-                                state.view.pinned.iter().any(|id| id == arg)
-                            } else {
-                                action == "pin"
-                            };
-                            state.fading.open(arg, &text, pinned);
-                        }
-                        state.injected.push_str(&text);
-                        if let Some((path, source)) = selection.snapshot {
-                            state.versions.insert(path, source);
-                        }
-                        Ok(KValue::Str(
-                            truncate_utf8(&selection.text, MAX_READ_BYTES).into(),
-                        ))
+                        let text = truncate_utf8(&selection.item.text, MAX_READ_BYTES);
+                        workspace.lock().unwrap().show(arg, selection, action == "pin");
+                        Ok(KValue::Str(text.into()))
                     }
                 }
             });
@@ -1098,56 +1168,15 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                 _ => return Err("run expects (command: String)".into()),
             };
 
-            let id = env.next_call_id();
-            (env.on_tool)(ToolEvent::Start {
-                id: id.clone(),
-                name: "run".to_string(),
-                kind: ToolKind::Execute,
-                title: format!("run `{command}`"),
-                path: None,
-                raw_input: json!({ "command": command }),
-            });
-
             env.effects.push("ran a shell command".into());
-            let result = match &host {
-                Some(host) => host.run(&id, &command, folder.as_deref(), &env.cancelled),
-                None => builtin_run(&env.root, &command, &env.cancelled),
-            };
-            match result {
-                Ok(res) => {
-                    let mut output = format!("exit {}", res.status);
-                    if !res.stdout.trim().is_empty() {
-                        output.push('\n');
-                        output.push_str(res.stdout.trim_end());
-                    }
-                    if !res.stderr.trim().is_empty() {
-                        output.push_str("\nstderr:\n");
-                        output.push_str(res.stderr.trim_end());
-                    }
-                    (env.on_tool)(ToolEvent::Finish {
-                        id,
-                        ok: res.ok,
-                        output,
-                        diff: None,
-                    });
-
-                    let map = KMap::new();
-                    map.insert("ok", KValue::Bool(res.ok));
-                    map.insert("status", KValue::Number(res.status.into()));
-                    map.insert("stdout", KValue::Str(res.stdout.into()));
-                    map.insert("stderr", KValue::Str(res.stderr.into()));
-                    Ok(KValue::Map(map))
-                }
-                Err(msg) => {
-                    (env.on_tool)(ToolEvent::Finish {
-                        id,
-                        ok: false,
-                        output: msg.clone(),
-                        diff: None,
-                    });
-                    Err(msg.into())
-                }
-            }
+            let res = run_command(&env, host.as_deref(), &command, folder.as_deref())
+                .map_err(koto::runtime::Error::from)?;
+            let map = KMap::new();
+            map.insert("ok", KValue::Bool(res.ok));
+            map.insert("status", KValue::Number(res.status.into()));
+            map.insert("stdout", KValue::Str(res.stdout.into()));
+            map.insert("stderr", KValue::Str(res.stderr.into()));
+            Ok(KValue::Map(map))
         });
     }
 
@@ -1168,54 +1197,9 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
                 }
             };
 
-            let id = env.next_call_id();
-            let short: String = prompt.chars().take(60).collect();
-            (env.on_tool)(ToolEvent::Start {
-                id: id.clone(),
-                name: "ask".to_string(),
-                kind: ToolKind::Think,
-                title: format!("ask: {short}"),
-                path: None,
-                raw_input: json!({ "prompt": prompt, "system": system }),
-            });
-
-            let mut msgs = Vec::new();
-            if let Some(sys) = system {
-                msgs.push(ChatMessage::system(sys));
-            }
-            msgs.push(ChatMessage::user(prompt));
-
-            let mut noop = |_| {};
-            match env.client.chat(&msgs, &env.cancelled, &mut noop) {
-                Ok(resp) => {
-                    (env.on_tool)(ToolEvent::Finish {
-                        id,
-                        ok: true,
-                        output: truncate_utf8(&resp.text, 4096),
-                        diff: None,
-                    });
-                    Ok(KValue::Str(resp.text.into()))
-                }
-                Err(ChatError::Cancelled) => {
-                    (env.on_tool)(ToolEvent::Finish {
-                        id,
-                        ok: false,
-                        output: "cancelled".to_string(),
-                        diff: None,
-                    });
-                    Err("cancelled".into())
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    (env.on_tool)(ToolEvent::Finish {
-                        id,
-                        ok: false,
-                        output: msg.clone(),
-                        diff: None,
-                    });
-                    Err(msg.into())
-                }
-            }
+            question(&env, &prompt, system.as_deref())
+                .map(|text| KValue::Str(text.into()))
+                .map_err(koto::runtime::Error::from)
         });
     }
 
@@ -1278,6 +1262,78 @@ fn register_builtins(prelude: &KMap, env: BuiltinEnv, file: Option<String>) {
     }
 }
 
+impl RunResult {
+    fn text(&self) -> String {
+        let mut output = format!("exit {}", self.status);
+        if !self.stdout.trim().is_empty() {
+            output.push('\n');
+            output.push_str(self.stdout.trim_end());
+        }
+        if !self.stderr.trim().is_empty() {
+            output.push_str("\nstderr:\n");
+            output.push_str(self.stderr.trim_end());
+        }
+        output
+    }
+}
+
+fn run_command(
+    env: &BuiltinEnv,
+    host: Option<&dyn crate::tools::Host>,
+    command: &str,
+    folder: Option<&str>,
+) -> Result<RunResult, String> {
+    let id = env.next_call_id();
+    (env.on_tool)(ToolEvent::Start {
+        id: id.clone(),
+        name: "run".to_string(),
+        kind: ToolKind::Execute,
+        title: format!("run `{command}`"),
+        path: None,
+        raw_input: json!({ "command": command }),
+    });
+    let result = match host {
+        Some(host) => host.run(&id, command, folder, &env.cancelled),
+        None => builtin_run(&env.root, command, &env.cancelled),
+    };
+    (env.on_tool)(ToolEvent::Finish {
+        id,
+        ok: result.as_ref().is_ok_and(|r| r.ok),
+        output: result.as_ref().map_or_else(Clone::clone, RunResult::text),
+        diff: None,
+    });
+    result
+}
+
+/// One question to the model, outside the agent's own context.
+fn question(env: &BuiltinEnv, prompt: &str, system: Option<&str>) -> Result<String, String> {
+    let id = env.next_call_id();
+    let short: String = prompt.chars().take(60).collect();
+    (env.on_tool)(ToolEvent::Start {
+        id: id.clone(),
+        name: "ask".to_string(),
+        kind: ToolKind::Think,
+        title: format!("ask: {short}"),
+        path: None,
+        raw_input: json!({ "prompt": prompt, "system": system }),
+    });
+    let mut messages: Vec<_> = system.map(ChatMessage::system).into_iter().collect();
+    messages.push(ChatMessage::user(prompt));
+    let result = match env.client.chat(&messages, &env.cancelled, &mut |_| {}) {
+        Ok(reply) if reply.truncated => Err("the answer was cut off, ask for a shorter one".into()),
+        Ok(reply) => Ok(reply.text),
+        Err(ChatError::Cancelled) => Err("cancelled".to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    (env.on_tool)(ToolEvent::Finish {
+        id,
+        ok: result.is_ok(),
+        output: truncate_utf8(result.as_ref().unwrap_or_else(|e| e), 4096),
+        diff: None,
+    });
+    result
+}
+
 pub(crate) fn resolve_existing_in_root(
     canon_root: &Path,
     requested: &str,
@@ -1310,6 +1366,17 @@ fn builtin_read(
     path_str: &str,
     range: Option<(usize, usize)>,
 ) -> Result<String, String> {
+    let lines_of = |content: &str| match range {
+        Some((start, end)) => {
+            let lines: Vec<&str> = content.lines().collect();
+            let start = start.saturating_sub(1).min(lines.len());
+            lines[start..end.min(lines.len())].join("\n")
+        }
+        None => content.to_string(),
+    };
+    if let Some(text) = stored(env, path_str) {
+        return Ok(truncate_utf8(&lines_of(&text), MAX_READ_BYTES));
+    }
     let target = resolve_existing_in_root(&env.root, path_str)?;
     let meta = fs::metadata(&target).map_err(|e| format!("stat failed for {path_str}: {e}"))?;
     if meta.is_dir() {
@@ -1340,16 +1407,7 @@ fn builtin_read(
             .versions
             .insert(target, content.clone());
     }
-    let selected = if let Some((start, end)) = range {
-        let lines: Vec<&str> = content.lines().collect();
-        let start_idx = start.saturating_sub(1).min(lines.len());
-        let end_idx = end.min(lines.len());
-        lines[start_idx..end_idx].join("\n")
-    } else {
-        content
-    };
-
-    Ok(truncate_utf8(&selected, MAX_READ_BYTES))
+    Ok(truncate_utf8(&lines_of(&content), MAX_READ_BYTES))
 }
 
 fn builtin_create(env: &BuiltinEnv, path: &str, text: &str) -> Result<(String, ToolDiff), String> {
@@ -1380,11 +1438,22 @@ fn find_lines(env: &BuiltinEnv, path: &str, needle: &str) -> Result<String, Stri
     if needle.is_empty() {
         return Err("empty search".into());
     }
+    if let Some(text) = stored(env, path) {
+        return Ok(matching(&text, needle));
+    }
     let target = resolve_existing_in_root(&env.root, path)?;
     if !target.is_file() {
         return Err("expected regular file".into());
     }
     let text = fs::read_to_string(&target).map_err(|e| e.to_string())?;
+    let found = matching(&text, needle);
+    if let Some(state) = &env.workspace {
+        state.lock().unwrap().versions.insert(target, text);
+    }
+    Ok(found)
+}
+
+fn matching(text: &str, needle: &str) -> String {
     let mut result = String::new();
     let mut count = 0;
     for (idx, line) in text.lines().enumerate() {
@@ -1397,10 +1466,13 @@ fn find_lines(env: &BuiltinEnv, path: &str, needle: &str) -> Result<String, Stri
             }
         }
     }
-    if let Some(state) = &env.workspace {
-        state.lock().unwrap().versions.insert(target, text);
-    }
-    Ok(format!("{count} matching lines (first 16)\n{result}"))
+    format!("{count} matching lines (first 16)\n{result}")
+}
+
+/// All of a stored result, when the path names one.
+fn stored(env: &BuiltinEnv, path: &str) -> Option<String> {
+    let jobs = env.workspace.as_ref()?.lock().unwrap().jobs.clone();
+    jobs.get(path).ok().map(|job| job.text)
 }
 
 fn unique(text: &str, needle: &str) -> Result<std::ops::Range<usize>, String> {

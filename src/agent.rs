@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::budget::BudgetSnapshot;
-use crate::echo::{EchoConfig, ToolEvent, ToolSink, Workspace, execute, parse_reply};
+use crate::echo::background::{self, Rights};
+use crate::echo::{EchoConfig, Found, ToolEvent, ToolSink, Workspace, execute, parse_reply};
 use crate::prompt::system_prompt;
 use crate::together::{ChatClient, ChatError, ChatEvent, ChatMessage};
 
@@ -64,6 +65,8 @@ pub struct AgentSession {
     // Prefix byte counts in user-role tool results, never inferred from untrusted text.
     injections: Vec<(usize, usize)>,
     rebuilt: String,
+    /// Added to the prompt of a helper agent.
+    note: String,
 }
 
 impl AgentSession {
@@ -81,7 +84,50 @@ impl AgentSession {
             session_cost: 0.0,
             injections: Vec::new(),
             rebuilt: String::new(),
+            note: String::new(),
         }
+    }
+
+    /// An agent working for another one, with rights of its own.
+    pub(crate) fn helper(
+        workspace_root: PathBuf,
+        client: Arc<dyn ChatClient>,
+        tools: Option<Arc<crate::tools::Tools>>,
+        rights: Rights,
+        note: String,
+        call_counter: Arc<AtomicU64>,
+    ) -> Self {
+        let mut session = Self::new(workspace_root, client);
+        {
+            let mut state = session.workspace.lock().unwrap();
+            state.tools = tools;
+            state.rights = rights;
+        }
+        session.note = note;
+        // Shared, so every action in one editor session has its own ID.
+        session.call_counter = call_counter;
+        session.echo_only()
+    }
+
+    /// Open something before the first turn.
+    pub(crate) fn show(&mut self, path: &str, found: Found) {
+        self.workspace.lock().unwrap().show(path, found, false);
+    }
+
+    /// What this agent has paid for its own model calls.
+    pub fn spent(&self) -> f64 {
+        self.session_cost
+    }
+
+    /// Keep background work and its results in a private folder.
+    pub fn with_scratch(self, dir: &std::path::Path) -> Result<Self, String> {
+        self.workspace.lock().unwrap().jobs =
+            crate::jobs::Jobs::stored(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(self)
+    }
+
+    pub fn jobs(&self) -> crate::jobs::Jobs {
+        self.workspace.lock().unwrap().jobs.clone()
     }
 
     pub fn echo_only(mut self) -> Self {
@@ -104,9 +150,20 @@ impl AgentSession {
         } else {
             system_prompt(&self.workspace_root)
         };
-        if let Some(tools) = &self.workspace.lock().unwrap().tools {
+        let state = self.workspace.lock().unwrap();
+        if let Some(tools) = &state.tools {
             prompt.push_str(&tools.prompt());
         }
+        let mut rights = state.rights.clone();
+        rights.run &= !self.strict
+            || rights.depth > 0
+            || state.tools.as_ref().is_some_and(|t| t.host().is_some());
+        prompt.push_str(&background::prompt(
+            &rights,
+            state.tools.as_ref().is_some_and(|t| !t.is_empty()),
+        ));
+        prompt.push_str(&self.note);
+        drop(state);
         self.messages[0] = ChatMessage::system(prompt);
     }
 
@@ -126,14 +183,16 @@ impl AgentSession {
         self.rebuilt.clear();
         {
             let mut state = self.workspace.lock().unwrap();
-            let mail = state.mail.take();
-            let tools = state.tools.take();
-            let fading = state.fading.empty();
-            *state = Default::default();
-            state.mail = mail;
-            state.tools = tools;
-            state.fading = fading;
-            state.limited = self.strict;
+            *state = Workspace {
+                mail: state.mail.take(),
+                tools: state.tools.take(),
+                jobs: state.jobs.clone(),
+                rights: state.rights.clone(),
+                relay_events: state.relay_events.clone(),
+                fading: state.fading.empty(),
+                limited: self.strict,
+                ..Default::default()
+            };
         }
         self.restore(turns);
     }
@@ -267,20 +326,50 @@ impl AgentSession {
     }
 
     /// Runs one user prompt through the prompt -> model -> Echo -> feedback loop.
+    /// Background work goes on after it, unless the person cancels the turn.
     pub fn run_turn(
         &mut self,
         user_prompt: &str,
         cancelled: Arc<AtomicBool>,
         sink: LoopSink,
     ) -> Result<StopReason, String> {
-        let report = {
+        let (jobs, relay) = {
+            let state = self.workspace.lock().unwrap();
+            (state.jobs.clone(), state.relay_events.clone())
+        };
+        let events = sink.clone();
+        relay
+            .lock()
+            .unwrap()
+            .start(Arc::new(move |event| events(LoopEvent::Tool(event))));
+        let result = self.rounds(user_prompt, cancelled, sink);
+        if matches!(result, Ok(StopReason::Cancelled)) {
+            jobs.cancel_all();
+        }
+        relay.lock().unwrap().stop();
+        result
+    }
+
+    fn rounds(
+        &mut self,
+        user_prompt: &str,
+        cancelled: Arc<AtomicBool>,
+        sink: LoopSink,
+    ) -> Result<StopReason, String> {
+        let (report, opened) = {
             let mut state = self.workspace.lock().unwrap();
             state.done = false;
             state.plan.clear();
-            self.strict && !state.relay
+            (
+                self.strict && !state.relay,
+                std::mem::take(&mut state.injected),
+            )
         };
         self.turn_starts.push(self.messages.len());
-        self.messages.push(ChatMessage::user(user_prompt));
+        if self.strict && !opened.is_empty() {
+            self.injections.push((self.messages.len(), opened.len()));
+        }
+        self.messages.push(ChatMessage::user(opened + user_prompt));
 
         let mut incomplete = false;
         let mut script_failures = 0;
@@ -295,6 +384,16 @@ impl AgentSession {
                 sink(LoopEvent::TextChunk("\n\n".to_string()));
             }
 
+            let news = {
+                let state = self.workspace.lock().unwrap();
+                (!state.relay).then(|| state.jobs.news()).flatten()
+            };
+            if let Some(news) = news
+                && let Some(last) = self.messages.last_mut()
+            {
+                last.content.push_str("\n\n");
+                last.content.push_str(&news);
+            }
             if self.strict {
                 self.compact()?;
             }
