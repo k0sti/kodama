@@ -333,6 +333,8 @@ struct BuiltinEnv {
     call_counter: Arc<AtomicU64>,
     block_calls: Arc<AtomicU64>,
     on_tool: ToolSink,
+    /// Holds the person's rules, which also cover commands.
+    tools: Option<Arc<crate::tools::Tools>>,
     effects: Effects,
 }
 
@@ -487,6 +489,7 @@ pub(crate) fn execute(
         cancelled: cfg.cancelled.clone(),
         call_counter: cfg.call_counter.clone(),
         block_calls: block_calls.clone(),
+        tools: tools.clone(),
     };
 
     let (limited, rights, relay) = env.workspace.as_ref().map_or_else(Default::default, |s| {
@@ -1292,10 +1295,13 @@ fn run_command(
         path: None,
         raw_input: json!({ "command": command }),
     });
-    let result = match host {
+    let permitted = env.tools.as_ref().map_or(Ok(()), |tools| {
+        tools.permit_run(&id, command, &env.cancelled)
+    });
+    let result = permitted.and_then(|()| match host {
         Some(host) => host.run(&id, command, folder, &env.cancelled),
         None => builtin_run(&env.root, command, &env.cancelled),
-    };
+    });
     (env.on_tool)(ToolEvent::Finish {
         id,
         ok: result.as_ref().is_ok_and(|r| r.ok),

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::VERSION;
 use crate::agent::{AgentSession, LoopEvent, LoopSink};
 use crate::echo::ToolEvent;
-use crate::mcp::Launch;
+use crate::mcp::{Launch, Remote};
 use crate::together::ChatClient;
 use crate::tools::{Ask, Tools};
 
@@ -162,12 +162,12 @@ impl JsonRpcWriter {
         }
     }
 
-    /// Servers the client configured for this session. Each call needs approval.
-    fn tools(&self, session_id: &str, servers: &[Value], cwd: &std::path::Path) -> Tools {
+    /// Asks the person about each call, until they allow a tool for the session.
+    fn approver(&self, session_id: &str) -> crate::tools::Approve {
         let writer = self.clone();
         let session = session_id.to_string();
         let approved = Mutex::new(HashSet::new());
-        let approve: crate::tools::Approve = Arc::new(move |ask, cancelled| {
+        Arc::new(move |ask, cancelled| {
             if approved.lock().unwrap().contains(ask.path) {
                 return Ok(());
             }
@@ -175,23 +175,41 @@ impl JsonRpcWriter {
                 approved.lock().unwrap().insert(ask.path.to_string());
             }
             Ok(())
-        });
+        })
+    }
+
+    /// Servers the client configured for this session. Each call needs approval.
+    fn tools(&self, session_id: &str, servers: &[Value], cwd: &std::path::Path) -> Tools {
+        let approve = self.approver(session_id);
         let mut tools = Tools::default();
         for server in servers {
             let name = server["name"].as_str().unwrap_or_default();
+            let list = |key: &str| server[key].as_array().into_iter().flatten();
+            let pairs = |key: &str| {
+                list(key)
+                    .filter_map(|v| Some((v["name"].as_str()?.into(), v["value"].as_str()?.into())))
+                    .collect()
+            };
+            if server["type"] == "http"
+                && let Some(url) = server["url"].as_str()
+            {
+                let remote = Remote {
+                    url: url.into(),
+                    headers: pairs("headers"),
+                };
+                tools = tools.remote(name, remote, approve.clone());
+                continue;
+            }
             let Some(command) = server["command"].as_str() else {
-                eprintln!("[kodama] MCP server '{name}' skipped: only stdio is supported");
+                eprintln!("[kodama] MCP server '{name}' skipped: use stdio or http");
                 continue;
             };
-            let list = |key: &str| server[key].as_array().into_iter().flatten();
             let launch = Launch {
                 command: command.into(),
                 args: list("args")
                     .filter_map(|v| v.as_str().map(String::from))
                     .collect(),
-                env: list("env")
-                    .filter_map(|v| Some((v["name"].as_str()?.into(), v["value"].as_str()?.into())))
-                    .collect(),
+                env: pairs("env"),
                 cwd: cwd.into(),
             };
             tools = tools.launch(name, launch, approve.clone());
@@ -407,7 +425,7 @@ fn serve_sessions<R: BufRead, W: Write + Send + 'static>(
                                         "embeddedContext": false
                                     },
                                     "mcpCapabilities": {
-                                        "http": false,
+                                        "http": matches!(access, Access::Client),
                                         "sse": false
                                     }
                                 },
@@ -514,7 +532,14 @@ fn serve_sessions<R: BufRead, W: Write + Send + 'static>(
                             Access::Client => writer.tools(&session_id, &params.mcp_servers, &cwd),
                             Access::Host(host) => Tools::default().with_host(host.clone()),
                         };
-                        if !tools.is_empty() {
+                        let tools = match std::env::var_os("KODAMA_POLICY") {
+                            Some(path) if !path.is_empty() => tools.with_policy(
+                                crate::policy::Policy::load(std::path::Path::new(&path)),
+                                Some(writer.approver(&session_id)),
+                            ),
+                            _ => tools,
+                        };
+                        if !tools.is_empty() || tools.has_policy() {
                             agent = agent.with_tools(Arc::new(tools));
                         }
                         if let Some((trigger, target)) = limits {
@@ -530,7 +555,14 @@ fn serve_sessions<R: BufRead, W: Write + Send + 'static>(
                                     continue;
                                 }
                             };
-                            agent = agent.with_mailbox(mail);
+                            // A registered agent also gets messages as synced files.
+                            agent =
+                                agent.with_mailbox(match std::env::var_os("KODAMA_AGENT_DIR") {
+                                    Some(dir) if !dir.is_empty() => {
+                                        mail.with_folder(std::path::Path::new(&dir))
+                                    }
+                                    _ => mail,
+                                });
                         }
                         agent.restore(&turns);
                         let slot = Arc::new(SessionSlot {

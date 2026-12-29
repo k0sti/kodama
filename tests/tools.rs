@@ -470,7 +470,7 @@ fn an_editor_server_starts_on_use_and_each_call_is_approved() {
     assert_eq!(run.result["stopReason"], "end_turn");
     let seen = run.model.seen.lock().unwrap();
     assert!(seen[0][0].content.contains("tools/mcp/my-blog\n"));
-    assert!(!seen[0][0].content.contains("remote"));
+    assert!(seen[0][0].content.contains("tools/mcp/remote"));
     let last: String = seen
         .last()
         .unwrap()

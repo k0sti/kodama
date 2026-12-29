@@ -1,6 +1,7 @@
 //! MCP tools the agent may use, shown as nodes under `tools/mcp`.
 //! A closed server costs one line. Opening a tool shows its input schema.
-use crate::mcp::{Client, Launch, Tool};
+use crate::mcp::{Client, Item, Launch, Remote, Tool};
+use crate::policy::{Policy, Rule};
 use serde_json::Value;
 use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -55,13 +56,19 @@ pub trait Host: Send + Sync {
 }
 
 enum Backend {
-    Mcp(Client),
+    Mcp(Box<Client>),
     Host(Arc<dyn Host>),
 }
 
 struct Live {
     client: Backend,
     tools: Vec<Tool>,
+}
+
+impl Live {
+    fn has(&self, kind: &str) -> bool {
+        matches!(&self.client, Backend::Mcp(client) if client.has(kind))
+    }
 }
 
 struct Server {
@@ -75,6 +82,7 @@ struct Server {
 enum Start {
     Running,
     Launch(Launch, Approve),
+    Remote(Remote, Approve),
     Host(Arc<dyn Host>),
 }
 
@@ -84,12 +92,16 @@ pub struct Tools {
     host: Option<Arc<dyn Host>>,
     /// Each list limits what is left. Paths of whole servers or single tools.
     only: Vec<Vec<String>>,
+    /// Rules a person or host set, and who can confirm where they ask for it.
+    policy: Policy,
+    confirm: Option<Approve>,
 }
 
 pub(crate) struct Call {
     live: Arc<Live>,
     server: String,
     tool: String,
+    prompt: bool,
     approve: Option<Approve>,
 }
 
@@ -120,7 +132,7 @@ impl Tools {
             name: name.into(),
             description: one_line(description, 160),
             live: Mutex::new(Some(Arc::new(Live {
-                client: Backend::Mcp(client),
+                client: Backend::Mcp(Box::new(client)),
                 tools,
             }))),
             start: Start::Running,
@@ -130,7 +142,54 @@ impl Tools {
 
     /// Add a server that starts when the agent first looks at it. All its tools
     /// are visible, and `approve` decides on every call.
-    pub fn launch(mut self, name: &str, launch: Launch, approve: Approve) -> Self {
+    pub fn launch(self, name: &str, launch: Launch, approve: Approve) -> Self {
+        self.add(name, Start::Launch(launch, approve))
+    }
+
+    /// The same for a server reached over HTTP.
+    pub fn remote(self, name: &str, remote: Remote, approve: Approve) -> Self {
+        self.add(name, Start::Remote(remote, approve))
+    }
+
+    /// Apply a person's rules. `confirm` asks them where a rule says so, and
+    /// without it such an action is refused.
+    pub fn with_policy(mut self, policy: Policy, confirm: Option<Approve>) -> Self {
+        self.policy = policy;
+        self.confirm = confirm;
+        self
+    }
+
+    pub(crate) fn has_policy(&self) -> bool {
+        !self.policy.is_empty()
+    }
+
+    /// Decide on a shell command by the person's rules.
+    pub(crate) fn permit_run(
+        &self,
+        id: &str,
+        command: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        match self.policy.rule("run", "") {
+            None | Some(Rule::Allow) => Ok(()),
+            Some(Rule::Deny) => Err("commands are blocked by the person's rules".into()),
+            Some(Rule::Confirm) => {
+                let ask = self.confirm.as_ref();
+                let ask = ask.ok_or("commands need approval, and nobody can give it here")?;
+                let input = Value::String(command.into());
+                ask(
+                    &Ask {
+                        call_id: id,
+                        path: "run",
+                        input: &input,
+                    },
+                    cancelled,
+                )
+            }
+        }
+    }
+
+    fn add(mut self, name: &str, start: Start) -> Self {
         let base: String = name
             .chars()
             .take(64)
@@ -156,7 +215,7 @@ impl Tools {
             name,
             description: String::new(),
             live: Mutex::new(None),
-            start: Start::Launch(launch, approve),
+            start,
         }));
         self
     }
@@ -207,10 +266,15 @@ impl Tools {
             servers: self.servers.clone(),
             host: self.host.clone().filter(|_| run),
             only,
+            policy: self.policy.clone(),
+            confirm: self.confirm.clone(),
         })
     }
 
     fn offers(&self, server: &str) -> bool {
+        if self.policy.hides(server) {
+            return false;
+        }
         let path = format!("{ROOT}/{server}");
         self.only.iter().all(|paths| {
             paths
@@ -220,6 +284,9 @@ impl Tools {
     }
 
     fn permits(&self, server: &str, tool: &str) -> bool {
+        if self.policy.rule(server, tool) == Some(Rule::Deny) {
+            return false;
+        }
         let server = format!("{ROOT}/{server}");
         let tool = format!("{server}/{tool}");
         self.only.iter().all(|paths| {
@@ -319,6 +386,11 @@ impl Tools {
             return Some(Ok(self.list()));
         }
         let name = rest.strip_prefix('/')?;
+        if let Some((server, what)) = name.split_once('/')
+            && let Some(found) = self.open_item(server, what, cancelled)
+        {
+            return Some(found);
+        }
         if name.contains('/') {
             return Some(self.find(path, cancelled).map(|(_, live, index)| {
                 let tool = &live.tools[index];
@@ -331,7 +403,8 @@ impl Tools {
         Some(server.live(cancelled).map(|live| {
             // A long list has to fit the size limit of one opened node.
             let width = if live.tools.len() > 50 { 80 } else { 160 };
-            live.tools
+            let tools: String = live
+                .tools
                 .iter()
                 .filter(|t| self.permits(name, &t.name))
                 .map(|t| {
@@ -340,7 +413,63 @@ impl Tools {
                         &one_line(&t.description, width),
                     )
                 })
-                .collect()
+                .collect();
+            let nodes = ["resources", "prompts"].into_iter();
+            tools
+                + &nodes
+                    .filter(|kind| live.has(kind) && self.permits(name, kind))
+                    .map(|kind| line(&format!("{path}/{kind}"), "What the server offers to read"))
+                    .collect::<String>()
+        }))
+    }
+
+    /// Resources and prompts, as `SERVER/resources/URI` and `SERVER/prompts/NAME`.
+    fn open_item(
+        &self,
+        server: &str,
+        what: &str,
+        cancelled: &AtomicBool,
+    ) -> Option<Result<String, String>> {
+        let (kind, id) = what.split_once('/').unwrap_or((what, ""));
+        if !matches!(kind, "resources" | "prompts") || !self.permits(server, kind) {
+            return None;
+        }
+        let live = match self.shown().find(|s| s.name == server)?.live(cancelled) {
+            Ok(live) => live,
+            Err(problem) => return Some(Err(problem)),
+        };
+        // A tool may have the same name.
+        if !live.has(kind) {
+            return None;
+        }
+        let Backend::Mcp(client) = &live.client else {
+            return None;
+        };
+        if kind == "resources" && !id.is_empty() {
+            return Some(client.read_resource(id, cancelled));
+        }
+        let items = match kind {
+            "resources" => client.resources(cancelled),
+            _ => client.prompts(cancelled),
+        };
+        Some(items.and_then(|items| {
+            let root = format!("{ROOT}/{server}/{kind}");
+            if id.is_empty() {
+                return Ok(items
+                    .iter()
+                    .map(|i| line(&format!("{root}/{}", i.id), &one_line(&i.description, 120)))
+                    .collect());
+            }
+            let missing = || format!("no prompt '{id}', open '{root}'");
+            let item = items.iter().find(|i| i.id == id).ok_or_else(missing)?;
+            if item.inputs.iter().any(|(_, required)| *required) {
+                return Ok(format!(
+                    "{}\nNeeds inputs. Use text = call '{root}/{id}', {{name: 'value'}}. Inputs: {}\n",
+                    item.description,
+                    inputs(item)
+                ));
+            }
+            client.prompt(id, &Value::Object(Default::default()), cancelled)
         }))
     }
 
@@ -368,7 +497,18 @@ impl Tools {
     }
 
     pub(crate) fn allowed(&self, path: &str, cancelled: &AtomicBool) -> Result<(), String> {
+        if self.prompt_path(path).is_some() {
+            return Ok(());
+        }
         self.find(path, cancelled).map(|_| ())
+    }
+
+    fn prompt_path<'a>(&self, path: &'a str) -> Option<(&Arc<Server>, &'a str)> {
+        let rest = path.strip_prefix(ROOT)?.strip_prefix('/')?;
+        let (server, name) = rest.split_once("/prompts/")?;
+        let server = self.shown().find(|s| s.name == server)?;
+        self.permits(&server.name, "prompts")
+            .then_some((server, name))
     }
 
     /// Check a call without asking anyone or running the tool.
@@ -378,6 +518,16 @@ impl Tools {
         input: &Value,
         cancelled: &AtomicBool,
     ) -> Result<Call, String> {
+        if let Some((server, name)) = self.prompt_path(path) {
+            // Reading a prompt changes nothing, like opening a resource.
+            return Ok(Call {
+                live: server.live(cancelled)?,
+                server: server.name.clone(),
+                tool: name.into(),
+                prompt: true,
+                approve: None,
+            });
+        }
         let (server, live, index) = self.find(path, cancelled)?;
         let tool = &live.tools[index];
         for key in tool.schema["required"].as_array().into_iter().flatten() {
@@ -403,9 +553,17 @@ impl Tools {
         Ok(Call {
             server: server.name.clone(),
             tool: tool.name.clone(),
-            approve: match &server.start {
-                Start::Launch(_, approve) => Some(approve.clone()),
-                Start::Running | Start::Host(_) => None,
+            prompt: false,
+            approve: match (self.policy.rule(&server.name, &tool.name), &server.start) {
+                (Some(Rule::Allow), _) => None,
+                (Some(_), _) => {
+                    let ask = self.confirm.clone();
+                    Some(ask.ok_or("this call needs approval, and nobody can give it here")?)
+                }
+                (None, Start::Launch(_, approve) | Start::Remote(_, approve)) => {
+                    Some(approve.clone())
+                }
+                (None, Start::Running | Start::Host(_)) => None,
             },
             live,
         })
@@ -417,7 +575,7 @@ impl Server {
         let mut slot = self.live.lock().unwrap();
         if let Some(live) = &*slot
             && match (&live.client, &self.start) {
-                (Backend::Mcp(client), Start::Launch(..)) => client.is_open(),
+                (Backend::Mcp(client), Start::Launch(..) | Start::Remote(..)) => client.is_open(),
                 _ => true,
             }
         {
@@ -429,8 +587,14 @@ impl Server {
             Start::Running => Err("not running".into()),
             Start::Launch(launch, _) => {
                 Client::launch(launch, TIMEOUT, cancelled).and_then(|client| {
-                    let tools = client.tools(cancelled)?;
-                    Ok((Backend::Mcp(client), tools))
+                    let tools = offered(&client, cancelled)?;
+                    Ok((Backend::Mcp(Box::new(client)), tools))
+                })
+            }
+            Start::Remote(remote, _) => {
+                Client::remote(remote, TIMEOUT, cancelled).and_then(|client| {
+                    let tools = offered(&client, cancelled)?;
+                    Ok((Backend::Mcp(Box::new(client)), tools))
                 })
             }
             Start::Host(host) => host
@@ -460,10 +624,27 @@ impl Call {
         cancelled: &AtomicBool,
     ) -> Result<String, String> {
         match &self.live.client {
+            Backend::Mcp(client) if self.prompt => client.prompt(&self.tool, input, cancelled),
             Backend::Mcp(client) => client.call(&self.tool, input, cancelled),
             Backend::Host(host) => host.call(id, &self.server, &self.tool, input, cancelled),
         }
     }
+}
+
+/// A server can have resources or prompts and no tools at all.
+fn offered(client: &Client, cancelled: &AtomicBool) -> Result<Vec<Tool>, String> {
+    if !client.has("tools") && (client.has("resources") || client.has("prompts")) {
+        return Ok(Vec::new());
+    }
+    client.tools(cancelled)
+}
+
+fn inputs(item: &Item) -> String {
+    let names = item.inputs.iter();
+    names
+        .map(|(name, required)| format!("{name}{}", if *required { "" } else { " (optional)" }))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn valid(name: &str) -> bool {

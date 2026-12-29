@@ -24,7 +24,7 @@ pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_048_576;
 
 static INIT_CRYPTO: Once = Once::new();
 
-fn ensure_crypto_provider() {
+pub(crate) fn ensure_crypto_provider() {
     INIT_CRYPTO.call_once(|| {
         // Use ring so builds do not require cmake/C++ toolchains for aws-lc-sys.
         #[allow(deprecated)]

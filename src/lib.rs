@@ -12,6 +12,8 @@ mod frontmatter;
 pub mod jobs;
 pub mod mailbox;
 pub mod mcp;
+/// A person's rules for outside actions.
+pub mod policy;
 pub mod prompt;
 /// Records visible ACP turns in a per-agent Markdown log.
 pub mod stream;

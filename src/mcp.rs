@@ -1,5 +1,6 @@
-//! Minimal MCP client over newline-delimited JSON-RPC (the stdio transport).
-//! It only lists and calls tools. The model never talks to it directly.
+//! Minimal MCP client over a server's own input and output, or over HTTP.
+//! It reads what a server offers and calls tools. The model never talks to it
+//! directly.
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -24,6 +25,8 @@ const UNSUPPORTED_VERSION: i64 = -32022;
 const PROBE: Duration = Duration::from_secs(10);
 const MAX_LINE: u64 = 8 * 1024 * 1024;
 const MAX_PAGES: usize = 100;
+
+mod http;
 
 type Pipe = Mutex<Box<dyn Write + Send>>;
 /// None once the server has closed its output.
@@ -55,14 +58,41 @@ impl Drop for Process {
     }
 }
 
+/// A server reached by URL, with the headers the person configured for it.
+#[derive(Debug, Clone)]
+pub struct Remote {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+enum Link {
+    Pipe {
+        // Dropped before the process, so the server sees its input close.
+        writer: Arc<Pipe>,
+        _process: Option<Process>,
+        pending: Pending,
+    },
+    Http(http::Http),
+}
+
 pub struct Client {
-    // Dropped before the process, so the server sees its input close.
-    writer: Arc<Pipe>,
-    _process: Option<Process>,
-    pending: Pending,
+    link: Link,
     next: AtomicU64,
     modern: bool,
     timeout: Duration,
+    capabilities: Value,
+    /// Inputs of each tool that an HTTP server also wants as headers.
+    mirrored: Mutex<HashMap<String, Vec<http::Mirror>>>,
+}
+
+/// Something a server offers to read, without its content.
+#[derive(Debug, Clone)]
+pub struct Item {
+    /// A resource's URI or a prompt's name.
+    pub id: String,
+    pub description: String,
+    /// A prompt's inputs, with whether each is required.
+    pub inputs: Vec<(String, bool)>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,21 +177,46 @@ impl Client {
                 *pending.lock().unwrap() = None;
             });
         }
-        let mut client = Self {
+        let link = Link::Pipe {
             writer,
             _process: process,
             pending,
+        };
+        Self::open(link, timeout, cancelled)
+    }
+
+    /// Use a server over streamable HTTP.
+    pub fn remote(
+        remote: &Remote,
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, String> {
+        Self::open(Link::Http(http::Http::new(remote)?), timeout, cancelled)
+    }
+
+    fn open(link: Link, timeout: Duration, cancelled: &AtomicBool) -> Result<Self, String> {
+        let mut client = Self {
+            link,
             next: AtomicU64::new(1),
             modern: true,
             timeout,
+            capabilities: Value::Null,
+            mirrored: Mutex::default(),
         };
         client.negotiate(cancelled)?;
         Ok(client)
     }
 
+    pub fn has(&self, capability: &str) -> bool {
+        self.capabilities[capability].is_object()
+    }
+
     /// Whether the server still answers. A stopped one has to be launched again.
     pub fn is_open(&self) -> bool {
-        self.pending.lock().unwrap().is_some()
+        match &self.link {
+            Link::Pipe { pending, .. } => pending.lock().unwrap().is_some(),
+            Link::Http(http) => http.is_open(),
+        }
     }
 
     fn negotiate(&mut self, cancelled: &AtomicBool) -> Result<(), String> {
@@ -185,10 +240,13 @@ impl Client {
         }
     }
 
-    fn discover(&self, cancelled: &AtomicBool) -> Result<Probe, String> {
+    fn discover(&mut self, cancelled: &AtomicBool) -> Result<Probe, String> {
         let wait = PROBE.min(self.timeout);
         let versions = match self.request("server/discover", json!({}), wait, cancelled) {
-            Ok(found) => found["supportedVersions"].clone(),
+            Ok(found) => {
+                self.capabilities = found["capabilities"].clone();
+                found["supportedVersions"].clone()
+            }
             Err(Failure::Rpc(e)) if e["code"] == UNSUPPORTED_VERSION => {
                 e["data"]["supported"].clone()
             }
@@ -204,7 +262,7 @@ impl Client {
         Err(format!("MCP server does not support version {MODERN}"))
     }
 
-    fn initialize(&self, cancelled: &AtomicBool) -> Result<(), Failure> {
+    fn initialize(&mut self, cancelled: &AtomicBool) -> Result<(), Failure> {
         let params = json!({
             "protocolVersion": LEGACY[0],
             "capabilities": {},
@@ -217,34 +275,148 @@ impl Client {
                 "MCP server chose an unsupported protocol version".into(),
             ));
         }
-        send(
-            &self.writer,
-            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        )
-        .map_err(Failure::Other)
+        self.capabilities = result["capabilities"].clone();
+        if let Link::Http(http) = &self.link {
+            http.agree(version);
+        }
+        self.notify(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .map_err(Failure::Other)
+    }
+
+    fn notify(&self, message: &Value) -> Result<(), String> {
+        match &self.link {
+            Link::Pipe { writer, .. } => send(writer, message),
+            Link::Http(http) => http.notify(message),
+        }
+    }
+
+    /// All entries of a paged list.
+    fn list(&self, method: &str, key: &str, cancelled: &AtomicBool) -> Result<Vec<Value>, String> {
+        let mut entries = Vec::new();
+        let mut params = json!({});
+        for _ in 0..MAX_PAGES {
+            let mut page = self
+                .request(method, params, self.timeout, cancelled)
+                .map_err(Failure::text)?;
+            let Value::Array(found) = page[key].take() else {
+                return Err(format!("invalid MCP answer to {method}"));
+            };
+            entries.extend(found);
+            match page["nextCursor"].as_str() {
+                Some(cursor) => params = json!({"cursor":cursor}),
+                None => return Ok(entries),
+            }
+        }
+        Err(format!("too many pages in the MCP answer to {method}"))
+    }
+
+    pub fn resources(&self, cancelled: &AtomicBool) -> Result<Vec<Item>, String> {
+        let found = self.list("resources/list", "resources", cancelled)?;
+        Ok(found
+            .iter()
+            .filter_map(|item| {
+                let name = item["title"].as_str().or(item["name"].as_str());
+                Some(Item {
+                    id: item["uri"].as_str()?.into(),
+                    description: [name, item["description"].as_str()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(": "),
+                    inputs: Vec::new(),
+                })
+            })
+            .collect())
+    }
+
+    pub fn prompts(&self, cancelled: &AtomicBool) -> Result<Vec<Item>, String> {
+        let found = self.list("prompts/list", "prompts", cancelled)?;
+        Ok(found
+            .iter()
+            .filter_map(|item| {
+                Some(Item {
+                    id: item["name"].as_str()?.into(),
+                    description: item["description"].as_str().unwrap_or("").into(),
+                    inputs: item["arguments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|a| Some((a["name"].as_str()?.into(), a["required"] == true)))
+                        .collect(),
+                })
+            })
+            .collect())
+    }
+
+    pub fn read_resource(&self, uri: &str, cancelled: &AtomicBool) -> Result<String, String> {
+        let result = self
+            .request(
+                "resources/read",
+                json!({"uri":uri}),
+                self.timeout,
+                cancelled,
+            )
+            .map_err(Failure::text)?;
+        complete(&result)?;
+        let parts = result["contents"].as_array().into_iter().flatten();
+        Ok(parts.map(text_of).collect::<Vec<_>>().join("\n"))
+    }
+
+    pub fn prompt(
+        &self,
+        name: &str,
+        args: &Value,
+        cancelled: &AtomicBool,
+    ) -> Result<String, String> {
+        let result = self
+            .request(
+                "prompts/get",
+                json!({"name":name,"arguments":args}),
+                self.timeout,
+                cancelled,
+            )
+            .map_err(Failure::text)?;
+        complete(&result)?;
+        let messages = result["messages"].as_array().into_iter().flatten();
+        Ok(messages
+            .map(|m| {
+                format!(
+                    "{}: {}",
+                    m["role"].as_str().unwrap_or("user"),
+                    text_of(&m["content"])
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     pub fn tools(&self, cancelled: &AtomicBool) -> Result<Vec<Tool>, String> {
-        let mut tools = Vec::new();
-        let mut params = json!({});
-        for _ in 0..MAX_PAGES {
-            let page = self
-                .request("tools/list", params, self.timeout, cancelled)
-                .map_err(Failure::text)?;
-            for tool in page["tools"].as_array().ok_or("invalid MCP tool list")? {
-                tools.push(Tool {
+        let mut found = self.list("tools/list", "tools", cancelled)?;
+        if matches!(self.link, Link::Http(_)) {
+            let mut mirrored = HashMap::new();
+            found.retain(|tool| {
+                let name = tool["name"].as_str().unwrap_or_default();
+                match http::mirrors(&tool["inputSchema"]) {
+                    Ok(mirrors) => mirrored.insert(name.to_string(), mirrors).is_none(),
+                    Err(problem) => {
+                        eprintln!("[kodama] MCP tool '{name}' skipped: {problem}");
+                        false
+                    }
+                }
+            });
+            *self.mirrored.lock().unwrap() = mirrored;
+        }
+        found
+            .into_iter()
+            .map(|mut tool| {
+                Ok(Tool {
                     name: tool["name"].as_str().ok_or("MCP tool has no name")?.into(),
                     description: tool["description"].as_str().unwrap_or("").into(),
-                    schema: tool["inputSchema"].clone(),
                     read_only: tool["annotations"]["readOnlyHint"] == true,
-                });
-            }
-            match page["nextCursor"].as_str() {
-                Some(cursor) => params = json!({"cursor":cursor}),
-                None => return Ok(tools),
-            }
-        }
-        Err("MCP tool list has too many pages".into())
+                    schema: tool["inputSchema"].take(),
+                })
+            })
+            .collect()
     }
 
     /// Returns the text of the result. A tool's own failure is an error.
@@ -257,16 +429,9 @@ impl Client {
                 cancelled,
             )
             .map_err(Failure::text)?;
-        if result["resultType"].as_str().unwrap_or("complete") != "complete" {
-            return Err("the tool asked for more input, which Kodama can't give yet".into());
-        }
-        let mut text = Vec::new();
-        for item in result["content"].as_array().into_iter().flatten() {
-            text.push(match item["text"].as_str() {
-                Some(part) => part.to_string(),
-                None => format!("[{} omitted]", item["type"].as_str().unwrap_or("content")),
-            });
-        }
+        complete(&result)?;
+        let parts = result["content"].as_array().into_iter().flatten();
+        let mut text: Vec<_> = parts.map(text_of).collect();
         if text.is_empty() && !result["structuredContent"].is_null() {
             text.push(result["structuredContent"].to_string());
         }
@@ -293,52 +458,97 @@ impl Client {
             });
         }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
-        let (sender, answer) = mpsc::channel();
-        self.pending
-            .lock()
-            .unwrap()
-            .as_mut()
-            .ok_or_else(|| Failure::Other("MCP server closed the connection".into()))?
-            .insert(id, sender);
-        let started = Instant::now();
-        let outcome = send(
-            &self.writer,
-            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
-        )
-        .and_then(|()| {
-            loop {
-                match answer.recv_timeout(Duration::from_millis(20)) {
-                    Ok(message) => return Ok(message),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err("MCP server closed the connection".into());
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                }
-                let reason = if cancelled.load(Ordering::SeqCst) {
-                    "cancelled"
-                } else if started.elapsed() >= timeout {
-                    "timed out"
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let mut message = match &self.link {
+            Link::Pipe {
+                writer, pending, ..
+            } => exchange(writer, pending, id, &request, timeout, cancelled),
+            Link::Http(http) => {
+                let extra = if method == "tools/call" && self.modern {
+                    let tool = request["params"]["name"].as_str().unwrap_or_default();
+                    let mirrored = self.mirrored.lock().unwrap();
+                    let mirrors = mirrored.get(tool).map_or(&[][..], Vec::as_slice);
+                    http::copies(mirrors, &request["params"]["arguments"])
                 } else {
-                    continue;
+                    Vec::new()
                 };
-                if method != "initialize" {
-                    let _ = send(
-                        &self.writer,
-                        &json!({"jsonrpc":"2.0","method":"notifications/cancelled",
-                            "params":{"requestId":id,"reason":reason}}),
-                    );
-                }
-                return Err(format!("{reason}, the server may still have acted"));
+                http.request(&request, self.modern, extra, timeout, cancelled)
             }
-        });
-        if let Some(pending) = self.pending.lock().unwrap().as_mut() {
-            pending.remove(&id);
         }
-        let mut message = outcome.map_err(Failure::Other)?;
+        .map_err(Failure::Other)?;
         if message["error"].is_object() {
             return Err(Failure::Rpc(message["error"].take()));
         }
         Ok(message["result"].take())
+    }
+}
+
+/// Send one request to a server's input and wait for its answer.
+fn exchange(
+    writer: &Pipe,
+    pending: &Pending,
+    id: u64,
+    request: &Value,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<Value, String> {
+    let (sender, answer) = mpsc::channel();
+    pending
+        .lock()
+        .unwrap()
+        .as_mut()
+        .ok_or("MCP server closed the connection")?
+        .insert(id, sender);
+    let started = Instant::now();
+    let outcome = send(writer, request).and_then(|()| {
+        loop {
+            match answer.recv_timeout(Duration::from_millis(20)) {
+                Ok(message) => return Ok(message),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("MCP server closed the connection".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let reason = if cancelled.load(Ordering::SeqCst) {
+                "cancelled"
+            } else if started.elapsed() >= timeout {
+                "timed out"
+            } else {
+                continue;
+            };
+            if request["method"] != "initialize" {
+                let _ = send(writer, &cancellation(id, reason));
+            }
+            return Err(format!("{reason}, the server may still have acted"));
+        }
+    });
+    if let Some(pending) = pending.lock().unwrap().as_mut() {
+        pending.remove(&id);
+    }
+    outcome
+}
+
+fn cancellation(id: u64, reason: &str) -> Value {
+    json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":id,"reason":reason}})
+}
+
+fn complete(result: &Value) -> Result<(), String> {
+    if result["resultType"].as_str().unwrap_or("complete") != "complete" {
+        return Err("the server asked for more input, which Kodama can't give yet".into());
+    }
+    Ok(())
+}
+
+fn text_of(item: &Value) -> String {
+    let item = if item["resource"].is_object() {
+        &item["resource"]
+    } else {
+        item
+    };
+    match item["text"].as_str() {
+        Some(text) => text.to_string(),
+        None => format!("[{} omitted]", item["type"].as_str().unwrap_or("content")),
     }
 }
 
