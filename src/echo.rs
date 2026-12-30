@@ -286,16 +286,20 @@ pub(crate) struct Workspace {
     pub answer: Option<String>,
     /// What the tools answered in the script that runs now. The model hasn't read it yet.
     pub unread: Vec<String>,
-    /// Whether an answer that nobody had read was held back in this turn already, or may go out.
-    pub held_back: bool,
+    /// The last answer that was held back in this turn. The model has read it since.
+    pub held_back: Option<String>,
+    /// In the last round there is no other to read an answer in.
+    pub last_round: bool,
 }
 impl Workspace {
-    /// Models like to end the turn with `finish call(...)` when they only meant to look. Once in a turn they get
-    /// to read such an answer instead.
+    /// Models like to end the turn with `finish call(...)` when they only meant to look. They get to read such an
+    /// answer instead, and can finish with it after that.
     fn hold_back(&mut self, answer: &str) -> bool {
-        let unread = !self.held_back && self.unread.iter().any(|text| text.trim() == answer.trim());
+        let has_read = self.last_round || self.held_back.as_deref() == Some(answer);
+        let unread = !has_read && self.unread.iter().any(|text| text.trim() == answer.trim());
         if unread {
-            (self.done, self.held_back) = (false, true);
+            self.done = false;
+            self.held_back = Some(answer.into());
         }
         unread
     }

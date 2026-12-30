@@ -279,11 +279,17 @@ fn an_answer_that_nobody_has_read_does_not_end_the_turn() {
     assert!(feedback.contains(r#"heard {"text":"hi"}"#), "{feedback}");
     assert_eq!((seen(&first), first.stop), (2, StopReason::EndTurn));
 
-    // Who insists may, and own words about it go out at once.
+    // Who has read it may finish with it, and own words about it go out at once.
     let again = run(&[finish, finish, "finish 'too late'"], LONG, None);
     assert_eq!((seen(&again), again.stop), (2, StopReason::EndTurn));
     let own = "r = call 'tools/mcp/demo/echo', {text: 'hi'}\nfinish 'It says {r}'";
     assert_eq!(seen(&run(&[own, "finish 'too late'"], LONG, None)), 1);
+
+    // Another answer is unread again, however often it happens.
+    let next = |text: &str| format!("finish call 'tools/mcp/demo/echo', {{text: '{text}'}}");
+    let (b, c) = (next("b"), next("c"));
+    let often = run(&[finish, "print 1", &b, &c, "finish 'done'"], LONG, None);
+    assert_eq!((seen(&often), often.stop), (5, StopReason::EndTurn));
 }
 
 #[test]
