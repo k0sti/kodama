@@ -397,6 +397,9 @@ subscriber may disconnect and can rejoin for a fresh snapshot.
 
 ## License
 
+Kodama is developed in Kide shares, and GitHub is a mirror of them: see
+[kide/README.md](kide/README.md). Don't push to `main` here.
+
 Copyright 2026 Kosti Rytkönen and Kodama contributors. Licensed under either
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 

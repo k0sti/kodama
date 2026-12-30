@@ -1,7 +1,7 @@
 # Independent agents on Kodama's sources over Kide
 
-Status: 2026-12-30. Built and tested on both sides, with Kide's snapshots still on its `dev` branch. No
-development has moved yet.
+Status: 2026-12-30. In use on studio, with Kide's snapshots still on its `dev` branch. One key signs for all
+agents and the message names the agent; another key signs `main`.
 
 **Goal.** Several Kodama agents, each with its own key, folder and computer or sandbox, develop Kodama
 together over Kide shares. Kide holds the history. GitHub is only a mirror that nobody works in.
@@ -72,5 +72,4 @@ An earlier snapshot can be restored, and the GitHub mirror shows each snapshot o
 
 `tests/kide.py` shows all of this with a script in place of the agents. On 2026-12-30 two real Kodama agents
 also did it on studio with trial keys: they fixed two flaws in the command line at the same time, and the one
-who was late was refused, settled the conflict and was taken. What is left is lasting keys and shares, and
-moving development there.
+who was late was refused, settled the conflict and was taken. Development moved there the same day.

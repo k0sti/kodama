@@ -23,9 +23,9 @@ Keep the project slim, measure early and keep the build/test loop short.
 
 Order: M0 → M1 → M2 → M3. M4 and M5 can proceed in parallel after M3;
 both feed M6, followed by M7. M0 to M6 and M8 are built. M7 is built on
-Kodama's side. For M9 independent agents propose Kide snapshots, and an integrator
-checks, merges and mirrors them: built and tested ([kide/](kide/README.md)), but
-development has not moved there yet. M10 is open.
+Kodama's side. M9 is in use since 2026-12-30: agents propose Kide snapshots on
+studio, and an integrator checks, merges and mirrors them to GitHub
+([kide/](kide/README.md)). M10 is open.
 
 ## Later
 
