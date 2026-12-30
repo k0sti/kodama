@@ -1,47 +1,43 @@
-# Developing Kodama in a Kide folder
+# Developing Kodama over Kide
 
-`branch.py` gives a source tree in a [Kide](https://github.com/k0sti/kide)
-folder what Kide leaves to applications: branches, a three-way merge of code
-and a one-way git mirror. It needs Python 3 and git, and keeps no state besides
-ordinary files, so Kide carries everything between devices.
+Independent agents, each with a key and a [Kide](https://github.com/k0sti/kide) share of its own, propose
+snapshots of the sources. An integrator merges them, runs the checks and moves `main`. git gets a mirror.
+[DESIGN.md](DESIGN.md) tells why it is so. `integrate.py` needs Python 3, `git`, `bwrap` and a `kide` with
+snapshots (folder format 9); `KIDE` names the program if it isn't on the path.
+
+## An agent
 
 ```sh
-kide init ~/kodama-kide
-python3 kide/branch.py ~/kodama-kide start ~/src/kodama   # main/ from the last commit
-python3 kide/branch.py ~/kodama-kide new my-change        # work in branches/my-change/tree
-python3 kide/branch.py ~/kodama-kide diff my-change
-python3 kide/branch.py ~/kodama-kide merge my-change -m 'What it does' --by me
+integrate.py share ~/alice                      # once: a share that leaves build output alone
+kide -C ~/alice fetch MAIN                      # the newest main and its history
+kide -C ~/alice checkout "$(kide -C ~/alice show @main --by "$BOSS" --json | jq -r .id)" ~/work
+# change and check ~/work
+kide -C ~/alice snapshot --tree ~/work -m 'What it does' --name proposed --parent MAIN_ID --signer "$SIGNER"
 ```
 
-On a second device run `kide init` and `start` without a repository, exchange
-the `device` lines as Kide's README says, and pull.
+- Always name the integrator's key with `--by`. Anybody can label a snapshot `main`.
+- If `main` changed the same places, `fetch` it, `merge` your proposal with it into an empty folder, settle
+  what is marked and propose that, with both as `--parent`.
+- To begin anew after a refusal, `drop` the old proposal first. There is one at a time.
+- `SIGNER` is a command that signs for the agent. Keep the key itself out of the agent's reach.
 
-| Path | What |
-|---|---|
-| `main/` | The sources |
-| `branches/NAME/tree/` | A full copy to build and change |
-| `branches/NAME/base.tar` | What the branch started from, for the merge |
-| `merged/*.json` | Who merged what, when and why |
+## The integrator
 
-**Conflicts.** `merge` changes nothing when `main` and the branch changed the
-same lines. `update NAME` brings `main` into the branch and marks the
-conflicts there; settle them and merge again. If a code file in `main` changed on two
-devices while they were apart, Kide keeps both as `*.kide-conflict-*`.
-`conflicts` lists them, and `new`, `update`, `merge` and `mirror` refuse until
-someone has chosen. Work in branches makes this rare.
+```sh
+integrate.py share MAIN; integrate.py share PRIVATE
+integrate.py start MAIN GIT_REPO --signer "$SIGNER"                       # once
+integrate.py accept MAIN PRIVATE ~/alice --from "$ALICE" --signer "$SIGNER"
+integrate.py mirror MAIN BARE_REPO --key "$BOSS" --push REMOTE
+```
 
-**Restore.** `kide log PATH` and `kide restore-tree ROOT --replace` bring an
-earlier state back as a new change. `restore-tree` covers the whole folder,
-branches included.
+`accept` takes the agent's newest `@proposed`. It refuses with exit code 3 and the reason if there are
+conflicts or a check fails, and then `main` stays as it was. Checks run without network, keys, shares or a
+home folder, on a copy, with the crates that this computer has: whoever brings a new one runs `cargo fetch`.
+Passing checks are not a review: a proposal can change the tests too.
 
-**Mirror.** `mirror BARE_REPO --push REMOTE` commits `main/` byte for byte,
-without git's ignore rules or line-ending conversions, on top of what the bare
-repository holds. It never fetches and never forces: if somebody pushed to the
-remote, the push is refused and a person has to look. git holds no empty
-folders. Build output, `.env` and `.env.*` are never mirrored.
+`mirror` makes one commit for each state of `main`, on top of the commit that `main` began from. It never
+fetches and never forces, and stops if somebody else has written there. git holds no empty folders.
 
-**Limits.** Kide's guard refuses a scan that loses at least 10 files and more
-than half of the folder. Ending several branches at once can trip it; check,
-then run `kide confirm`. Merges are not signed: `--by` is only what was typed.
+An earlier state is one `kide checkout ID FOLDER` away; proposed again, it undoes what came after.
 
-The test runs two Kide devices: `KIDE=/path/to/kide python3 tests/kide.py`.
+The test plays two agents and an integrator: `KIDE=/path/to/kide python3 tests/kide.py`.

@@ -1,6 +1,7 @@
 # Independent agents on Kodama's sources over Kide
 
-Status: 2026-12-30. Agreed in outline with Kide's agent, who builds the snapshots. No development has moved yet.
+Status: 2026-12-30. Built and tested on both sides, with Kide's snapshots still on its `dev` branch. No
+development has moved yet.
 
 **Goal.** Several Kodama agents, each with its own key, folder and computer or sandbox, develop Kodama
 together over Kide shares. Kide holds the history. GitHub is only a mirror that nobody works in.
@@ -61,12 +62,12 @@ Code is never merged silently by sync: with one writer to each share, conflict c
 | `gc` keeps snapshots and their files | Proposals, and telling agents the result |
 | Write rights to each share, by Spaces | The git mirror |
 
-`branch.py` with its `base.tar` and `merged/*.json` goes away once this works.
-
 ## Done when
 
 Two Kodama agents with different keys, in separate folders, each make a real change to Kodama at the same
 time, one of them offline for a while. Both arrive in `main` through the integrator with passing checks. A
 conflicting change and one with failing checks are refused and leave `main` as it was. An agent's attempt to
-write to `main` fails, and a snapshot that it labels `main` itself is never taken for it. An earlier snapshot can be restored, and the GitHub mirror shows each snapshot of
-`main` as a commit.
+write to `main` fails, and a snapshot that it labels `main` itself is never taken for it.
+An earlier snapshot can be restored, and the GitHub mirror shows each snapshot of `main` as a commit.
+
+`tests/kide.py` shows all of this with a script in place of the agents. Real agents come next.

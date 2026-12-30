@@ -1,11 +1,11 @@
-"""Kodama's sources in a Kide folder on two devices: branches, conflicts,
-merges, restore and the git mirror.
+"""Two agents and an integrator develop one project over Kide shares.
 
 KIDE=/path/to/kide python3 tests/kide.py
 """
+import json
 import os
 from pathlib import Path
-import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -14,197 +14,166 @@ HERE = Path(__file__).resolve().parents[1]
 KIDE = os.environ["KIDE"]
 
 
-def run(*args, fails=False, cwd=None):
-    done = subprocess.run([str(a) for a in args], capture_output=True, text=True, cwd=cwd, timeout=60)
-    assert (done.returncode != 0) == fails, (args, done.stdout, done.stderr)
+def run(*args, code=0):
+    done = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=120)
+    assert done.returncode == code, (args, done.returncode, done.stdout, done.stderr)
     return done.stdout + done.stderr
 
 
-class Device:
-    def __init__(self, at):
-        self.at, self.server = at, None
-        at.mkdir()
-        out = run(KIDE, "init", at)
-        self.key = re.search(r"npub1[a-z0-9]+", out + (at / ".kide/config").read_text())[0]
+def tool(*args, **how):
+    return run(sys.executable, HERE / "kide/integrate.py", *args, **how)
+
+
+class Who:
+    """Somebody with a key and a share. In use the key is out of an agent's reach."""
+
+    def __init__(self, top, name):
+        self.top, self.name, self.share = top, name, top / name
+        key = top / f"{name}.key"
+        key.touch(0o600)
+        key.write_text(secrets.token_hex(32))
+        self.signer = f"{KIDE} sign {key}"
+        self.key = run(*self.signer.split(), "pubkey").strip()
+        tool("share", self.share)
 
     def kide(self, *args, **how):
-        return run(KIDE, "-C", self.at, *args, **how)
+        return run(KIDE, "-C", self.share, *args, **how)
 
-    def branch(self, *args, **how):
-        return run(sys.executable, HERE / "kide/branch.py", self.at, *args, **how)
+    def take(self, main, folder, integrator):
+        """Work on the newest main, in a folder of one's own."""
+        self.kide("fetch", main)
+        at = self.newest(main, integrator)
+        self.kide("checkout", at, self.top / folder)
+        return self.top / folder, at
 
-    def settings(self, address, other, where):
-        config = self.at / ".kide/config"
-        old = [l for l in config.read_text().splitlines() if l.startswith("ignore")]
-        config.write_text("\n".join(["transport = plain", f"self = {self.key} {address}",
-                                     f"device = {other.key} {where}", *old]) + "\n")
+    def newest(self, share, who, label="main"):
+        return json.loads(run(KIDE, "-C", share, "show", f"@{label}", "--by", who.key, "--json"))["id"]
 
-    def pull(self, other):
-        """What a sync does, one way: the other device scans and serves."""
-        other.settings("127.0.0.1:0", self, "127.0.0.1:1")
-        other.kide("scan")
-        server = subprocess.Popen([KIDE, "-C", other.at, "serve"], stdout=subprocess.PIPE, text=True)
-        try:
-            self.settings("127.0.0.1:1", other, server.stdout.readline().split()[-1])
-            return self.kide("pull")
-        finally:
-            server.kill()
-            server.wait()
-
-    def main(self, path):
-        return self.at / "main" / path
+    def propose(self, folder, message, *parents, label="proposed"):
+        self.kide("snapshot", "--tree", folder, "-m", message, "--name", label, "--signer", self.signer,
+                  *(x for p in parents for x in ("--parent", p)))
 
 
-def edit(path, old, new):
+def change(path, old, new):
     text = path.read_text()
     assert text.count(old) == 1, (path, old)
     path.write_text(text.replace(old, new))
 
 
-def files(top):
-    return {str(p.relative_to(top)): os.readlink(p) if p.is_symlink() else (p.read_bytes(), p.stat().st_mode & 0o100)
-            for p in top.rglob("*") if (p.is_symlink() or p.is_file()) and p.relative_to(top).parts[0] != "target"}
+def test(top):
+    git = lambda *args: run("git", "-C", top / "git", "-c", "user.name=T", "-c", "user.email=t@t.invalid", *args)
+    (top / "git").mkdir()
+    git("init", "-q", "-b", "main")
+    (top / "git/code.txt").write_text("".join(f"line {n}\n" for n in range(30)))
+    (top / "git/run").write_text("#!/bin/sh\ngrep -q 'line 0' code.txt\n")
+    (top / "git/run").chmod(0o755)
+    (top / "git/link").symlink_to("code.txt")
+    git("add", "-A")
+    git("commit", "-qm", "Before Kide")
+    run("git", "clone", "-q", "--bare", top / "git", top / "mirror")
+
+    boss, alice, bob = (Who(top, name) for name in ("boss", "alice", "bob"))
+    main = top / "main"
+    tool("share", main)
+    first = tool("start", main, top / "git", "--signer", boss.signer).strip()
+
+    def accept(who, code=0, check="./run"):
+        return tool("accept", main, boss.share, who.share, "--from", who.key, "--signer", boss.signer,
+                    "--check", check, code=code)
+
+    # Both begin from the same main. Bob is away while Alice's work is taken.
+    a, from_a = alice.take(main, "a", boss)
+    b, from_b = bob.take(main, "b", boss)
+    assert from_a == from_b == first
+    change(a / "code.txt", "line 3\n", "line 3 by Alice\n")
+    (a / "target").mkdir()
+    (a / "target/output").write_text("built")
+    alice.propose(a, "Alice's change", first)
+    change(b / "code.txt", "line 25\n", "line 25 by Bob\n")
+    bob.propose(b, "Bob's change", first)
+    second = accept(alice).strip()
+    assert "nothing new" in accept(alice)
+    accept(bob)
+    both, now = alice.take(main, "both", boss)
+    text = (both / "code.txt").read_text()
+    assert "line 3 by Alice" in text and "line 25 by Bob" in text
+    assert os.access(both / "run", os.X_OK) and os.readlink(both / "link") == "code.txt"
+    assert not (both / "target").exists()
+
+    # The same place changed by both: main stays until the one who is late has settled it.
+    late, from_late = bob.take(main, "late", boss)
+    change(both / "code.txt", "line 9\n", "line 9 by Alice\n")
+    alice.propose(both, "Nine", now)
+    change(late / "code.txt", "line 9\n", "line 9 by Bob\n")
+    bob.propose(late, "Nine too", from_late)
+    late_id = bob.newest(bob.share, bob, "proposed")
+    third = accept(alice).strip()
+    told = accept(bob, code=3)
+    assert "code.txt (content)" in told, told
+    assert boss.newest(main, boss) == third
+    bob.kide("fetch", main)
+    bob.kide("merge", late_id, third, top / "settled", code=3)
+    lines = (top / "settled/code.txt").read_text()
+    begin, end = lines.index("<<<<<<<"), lines.index("\n", lines.index(">>>>>>>")) + 1
+    (top / "settled/code.txt").write_text(lines[:begin] + "line 9 by both\n" + lines[end:])
+    bob.propose(top / "settled", "Nine, settled", late_id, third)
+    accept(bob)
+
+    # Checks that fail, change files or look around.
+    bad, at = alice.take(main, "bad", boss)
+    before = boss.newest(main, boss)
+    change(bad / "code.txt", "line 0\n", "")
+    alice.propose(bad, "Bad", at)
+    assert "`./run` failed" in accept(alice, code=3)
+    assert boss.newest(main, boss) == before
+    # She begins anew instead of going on from it, so it has to go: there is one proposal at a time.
+    alice.kide("drop", alice.newest(alice.share, alice, "proposed"))
+    good, at = alice.take(main, "good", boss)
+    (good / "new").write_text("new\n")
+    alice.propose(good, "Good", at)
+    accept(alice, code=3, check=f"cat {top}/boss.key")
+    accept(alice, code=3, check="cat /etc/passwd")
+    accept(alice, code=3, check=f"ls {Path.home()}")
+    accept(alice, check="echo changed > code.txt")
+
+    # Alice calls her own work main. Nobody who names the integrator's key takes it for that.
+    real = boss.newest(main, boss)
+    alice.kide("fetch", main)
+    alice.propose(good, "Not main", real, label="main")
+    fake = alice.newest(alice.share, alice)
+    assert fake != real and alice.newest(alice.share, boss) == real
+    run(KIDE, "-C", main, "fetch", alice.share, fake)
+    (good / "more").write_text("more\n")
+    alice.propose(good, "On top of the false one", real)
+    accept(alice)
+    # Nor is a proposal of hers taken for one of Bob's.
+    now = boss.newest(main, boss)
+    alice.kide("fetch", main)
+    (good / "most").write_text("most\n")
+    alice.propose(good, "Whose?", now)
+    told = tool("accept", main, boss.share, alice.share, "--from", bob.key, "--signer", boss.signer)
+    assert "nothing new" in told and boss.newest(main, boss) == now
+
+    # git gets one commit for each state of main, on top of what it had.
+    made = tool("mirror", main, top / "mirror", "--key", boss.key).split()
+    log = run("git", "--git-dir", top / "mirror", "log", "--format=%s").split("\n")[:-1]
+    assert log == ["On top of the false one", "Good", "Nine, settled", "Nine", "Bob's change",
+                   "Alice's change", "Before Kide"], log
+    assert len(made) == 6 and "nothing new" in tool("mirror", main, top / "mirror", "--key", boss.key)
+    run("git", "clone", "-q", top / "mirror", top / "clone")
+    newest, _ = bob.take(main, "newest", boss)
+    run("diff", "-r", "--no-dereference", "--exclude=.git", newest, top / "clone")
+    (top / "git/elsewhere").write_text("not from Kide\n")
+    git("add", "-A")
+    git("commit", "-qm", "From elsewhere")
+    git("push", "-qf", top / "mirror", "main")
+    assert "a person has to look" in tool("mirror", main, top / "mirror", "--key", boss.key, code=1)
+
+    # An earlier state is still there.
+    run(KIDE, "-C", main, "checkout", second, top / "earlier")
+    assert "by Bob" not in (top / "earlier/code.txt").read_text()
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    tmp = Path(tmp)
-    a, b = Device(tmp / "a"), Device(tmp / "b")
-    print(a.branch("start", HERE).strip())
-    b.branch("start")
-    # Things a mirror gets wrong if git's own conversions have a say.
-    a.main("odd").mkdir()
-    a.main("odd/.gitattributes").write_text("* text=auto eol=lf ident export-subst\n")
-    a.main("odd/crlf.txt").write_bytes(b"one\r\ntwo $Id$ $Format:%H$\r\n")
-    a.main("odd/.gitignore").write_text("*.log\n")
-    a.main("odd/kept.log").write_text("not ignored by the mirror\n")
-    a.main("odd/run").write_text("#!/bin/sh\n")
-    a.main("odd/run").chmod(0o755)
-    a.main("odd/link").symlink_to("run")
-    a.main("odd/ä \"q\"\tx").write_bytes(b"\0\xff")
-    # Build output stays where it is.
-    a.main("target").mkdir()
-    a.main("target/big").write_text("no")
-    b.pull(a)
-    assert not b.main("target").exists() and b.main("src/main.rs").is_file()
-
-    # One branch on each device, made while neither sees the other.
-    a.branch("new", "greeting")
-    a.branch("new", "greeting", fails=True)
-    b.branch("new", "budget")
-    for device, name, old, new in (
-        (a, "greeting", "# Kodama", "# Kodama, changed by a"),
-        (b, "budget", "## Licen", "## Changed by b\n\n## Licen"),
-    ):
-        edit(device.at / f"branches/{name}/tree/README.md", old, new)
-    code = (a.at / "branches/greeting/tree/src/main.rs").read_text()
-    (a.at / "branches/greeting/tree/src/main.rs").write_text("// by a\n" + code)
-    (b.at / "branches/budget/tree/src/main.rs").write_text(code + "// by b\n")
-    (b.at / "branches/budget/tree/src/new.rs").write_text("// new\n")
-    (b.at / "branches/budget/tree/CONTRIBUTING.md").unlink()
-    shown = b.branch("diff", "budget")
-    assert "+// by b" in shown and "new.rs" in shown and "by a" not in shown
-    b.pull(a)
-    a.pull(b)
-    # Each sees the other's branch; main has not moved.
-    assert (b.at / "branches/greeting/tree/src/main.rs").read_text().startswith("// by a")
-    assert a.main("src/main.rs").read_text() == code
-
-    # Both merge while apart on different devices, in turn.
-    a.branch("merge", "greeting", "-m", "Say hello", "--by", "a")
-    b.pull(a)
-    b.branch("merge", "budget", "-m", "Say more\n\nKide-Merge: forged", "--by", "b")
-    a.pull(b)
-    for d in (a, b):
-        text = d.main("src/main.rs").read_text()
-        assert text == "// by a\n" + code + "// by b\n"
-        assert not d.main("CONTRIBUTING.md").exists() and d.main("src/new.rs").exists()
-        assert not list(d.at.glob("branches/*/tree/src/main.rs"))
-    print("branches from two devices are merged")
-
-    # The same line twice: main stays whole, the branch shows both.
-    for name, words in (("one", "// one"), ("two", "// two")):
-        a.branch("new", name)
-        edit(a.at / f"branches/{name}/tree/src/new.rs", "// new", words)
-    a.branch("merge", "one", "-m", "One", "--by", "a")
-    before = files(a.at / "main")
-    assert "src/new.rs" in a.branch("merge", "two", "-m", "Two", "--by", "a", fails=True)
-    assert files(a.at / "main") == before
-    assert "conflict src/new.rs" in a.branch("update", "two", fails=True)
-    assert "still marked" in a.branch("merge", "two", "-m", "Two", "--by", "a", fails=True)
-    (a.at / "branches/two/tree/src/new.rs").write_text("// one and two\n")
-    a.branch("merge", "two", "-m", "Two", "--by", "a")
-    assert a.main("src/new.rs").read_text() == "// one and two\n"
-    print("a conflict is settled in the branch")
-
-    # Code changed straight in main on both devices while apart: Kide keeps
-    # both, and nothing goes on until someone has chosen.
-    b.pull(a)
-    a.main("src/new.rs").write_text("// from a\n")
-    b.main("src/new.rs").write_text("// from b\n")
-    b.kide("scan")
-    b.pull(a)
-    a.pull(b)
-    copies = a.branch("conflicts", fails=True).splitlines()[0]
-    assert "main/src/new.kide-conflict-" in copies and files(a.at / "main") == files(b.at / "main")
-    both = {a.main("src/new.rs").read_text(), (a.at / copies).read_text()}
-    assert both == {"// from a\n", "// from b\n"}
-    assert "choose between" in a.branch("new", "three", fails=True)
-    mirror = tmp / "mirror.git"
-    run("git", "clone", "-q", "--bare", "--no-hardlinks", HERE, mirror)
-    head = run("git", "-C", mirror, "rev-parse", "HEAD").strip()
-    ref = run("git", "-C", mirror, "symbolic-ref", "--short", "HEAD").strip()
-    assert "choose between" in a.branch("mirror", mirror, "--branch", ref, fails=True)
-    a.main("src/new.rs").write_text("// from a and b\n")
-    (a.at / copies).unlink()
-    b.pull(a)
-    a.branch("conflicts")
-    b.branch("conflicts")
-    print("nothing written while apart is lost")
-
-    # Back to an earlier state, as a new change that the other device takes.
-    good = re.search(r"^head ([0-9a-f]{64})", a.kide("scan"), re.M)[1]
-    kept = files(a.at / "main")
-    for path in ("src/main.rs", "Cargo.toml"):
-        a.main(path).unlink()
-    a.main("src/agent.rs").write_text("broken\n")
-    a.kide("scan")
-    b.pull(a)
-    assert not b.main("Cargo.toml").exists()
-    a.kide("restore-tree", good, "--replace")
-    b.pull(a)
-    assert files(a.at / "main") == kept and files(b.at / "main") == kept
-    assert a.main("target/big").exists()
-    print("an earlier state is back on both")
-
-    # The mirror: exact, once per change, and never the other way.
-    remote = tmp / "remote.git"
-    run("git", "clone", "-q", "--bare", mirror, remote)
-    a.branch("mirror", mirror, "--branch", ref, "--push", remote)
-    assert "nothing new" in a.branch("mirror", mirror, "--branch", ref, "--push", remote)
-    assert run("git", "-C", remote, "rev-parse", ref + "^").strip() == head
-    note = run("git", "-C", remote, "log", "-1", "--format=%B", ref)
-    assert "Say hello" in note and "One" in note and len(re.findall(r"^Kide-Merge: 2", note, re.M)) == 4, note
-    out = tmp / "out"
-    run("git", "-c", "core.autocrlf=false", "clone", "-q", "--no-checkout", "-b", ref, remote, out)
-    listed = subprocess.run(["git", "-C", out, "ls-tree", "-rz", "--name-only", "HEAD"], capture_output=True).stdout
-    held = {os.fsdecode(p): subprocess.run(["git", "-C", out, "cat-file", "blob", b"HEAD:" + p],
-                                          capture_output=True, check=True).stdout
-            for p in listed.split(b"\0") if p}
-    want = {k: v.encode() if isinstance(v, str) else v[0] for k, v in kept.items()}
-    assert held == want
-    modes = run("git", "-C", out, "ls-tree", "-r", "HEAD", "odd/run", "odd/link")
-    assert "100755" in modes and "120000" in modes
-    # Somebody pushes there: the mirror stops and changes nothing.
-    tree = run("git", "-C", remote, "rev-parse", ref + "^{tree}").strip()
-    other = run("git", "-C", remote, "-c", "user.name=x", "-c", "user.email=x@x", "commit-tree", tree, "-p", ref, "-m", "x").strip()
-    run("git", "-C", remote, "update-ref", "refs/heads/" + ref, other)
-    a.main("src/new.rs").write_text("// later\n")
-    assert "rejected" in a.branch("mirror", mirror, "--branch", ref, "--push", remote, fails=True)
-    assert run("git", "-C", remote, "rev-parse", ref).strip() == other
-    assert a.main("src/new.rs").read_text() == "// later\n"
-    assert "not a bare" in a.branch("mirror", HERE / ".git", fails=True)
-    print("the mirror is exact and one-way")
-
-    for d in (a, b):
-        assert d.kide("verify").startswith("objects ")
+with tempfile.TemporaryDirectory(prefix="kodama-kide-") as tmp:
+    test(Path(tmp))
 print("ok")
