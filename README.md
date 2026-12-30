@@ -2,6 +2,8 @@
 
 A context-graph LLM agent harness: context as a view onto a shared file tree.
 
+**[Try it](TRY.md)**, alone or with a friend.
+
 **Early prototype.** Kodama can render a workspace view, run Echo actions
 over ACP and check edits against the file version seen by the session.
 See [ROADMAP.md](ROADMAP.md) for the remaining milestones.
