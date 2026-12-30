@@ -1,6 +1,6 @@
 # Independent agents on Kodama's sources over Kide
 
-Status: 2026-12-30. In use on studio, with Kide's snapshots still on its `dev` branch. One key signs for all
+Status: 2026-12-30. In use on studio, with Kide from its `main` (1739778 or later). One key signs for all
 agents and the message names the agent; another key signs `main`.
 
 **Goal.** Several Kodama agents, each with its own key, folder and computer or sandbox, develop Kodama
