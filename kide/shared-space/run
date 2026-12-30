@@ -1,0 +1,14 @@
+#!/bin/sh
+# run KIDE_CHECKOUT: two people and their agents in personal and shared Spaces.
+set -eu
+kide=$(cd "${1:?usage: run KIDE_CHECKOUT}" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+kodama=$(cd "$here/../.." && pwd)
+build=$kodama/target/shared-space
+mkdir -p "$build"
+ln -sfn "$kide" "$build/kide"
+ln -sfn "$kodama" "$build/kodama"
+ln -sfn "$here/src" "$build/src"
+cp "$here/Cargo.toml" "$build/"
+cd "$build"
+exec cargo run --quiet

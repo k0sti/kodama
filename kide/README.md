@@ -63,3 +63,19 @@ fetches and never forces, and stops if somebody else has written there. git hold
 An earlier state is one `kide checkout ID FOLDER` away; proposed again, it undoes what came after.
 
 The test plays two agents and an integrator: `KIDE=/path/to/kide python3 tests/kide.py`.
+
+## Two people in one space
+
+```sh
+kide/shared-space/run KIDE_CHECKOUT
+```
+
+This demo has two people, each with a computer, a personal Space and a Kodama agent, and a group Space that
+they share. The agents are real Kodama sessions with a scripted model, so it costs nothing. The computers are
+folders here that meet over authenticated sockets. It shows and checks that:
+
+- only members connect, and a personal draft stays private until it is published;
+- both agents work apart, and their edits are merged and signed with the names of the person and the agent;
+- a conflict keeps both versions until an agent settles it: side by side in prose, as a copy beside code;
+- viewers, editors and agents keep to their rights, and a removed member's work waits for an admin;
+- where signatures are optional, a stranger may write without a name, and others may still sign.

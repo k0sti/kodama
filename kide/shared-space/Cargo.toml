@@ -1,0 +1,15 @@
+[package]
+name = "shared-space"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace: Kodama itself does not depend on Kide. `run` builds this
+# in Kodama's target folder, with links to both sources.
+[workspace]
+
+[dependencies]
+kodama = { path = "kodama" }
+kide = { path = "kide/crates/kide", default-features = false, features = ["fips"] }
+kide-spaces = { path = "kide/crates/kide-spaces" }

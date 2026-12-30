@@ -25,7 +25,9 @@ Order: M0 → M1 → M2 → M3. M4 and M5 can proceed in parallel after M3;
 both feed M6, followed by M7. M0 to M6 and M8 are built. M7 is built on
 Kodama's side. M9 is in use since 2026-12-30: agents propose Kide snapshots on
 studio, and an integrator checks, merges and mirrors them to GitHub
-([kide/](kide/README.md)). M10 is open.
+([kide/](kide/README.md)). M10 has a demo that passes on one computer, with
+scripted models ([kide/shared-space/](kide/shared-space)). Two real people with
+real agents on two computers have not tried it yet.
 
 ## Later
 
