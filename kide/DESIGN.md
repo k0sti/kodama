@@ -37,7 +37,7 @@ Files, executable files, links and empty folders are kept. The id is the hash of
 `@main` is the newest snapshot labelled `main`. A label proves nothing by itself, as an agent can write it
 too. So everyone who reads `main` also names the integrator's key, and only what that key signed counts.
 
-Open, for Kosti: whether an agent signs with its own key, or an AI's lasting key signs and credits the agent.
+Decided on 2026-12-30: one lasting AI key signs for all of Kodama's agents and the message names the agent. The integrator has a key of its own.
 
 ## How a change goes
 

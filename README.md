@@ -395,10 +395,12 @@ Watch reports public activity and a heartbeat during quiet periods.
 It excludes chat text, tool arguments, results and diffs. A slow
 subscriber may disconnect and can rejoin for a fresh snapshot.
 
-## License
+## Development
 
 Kodama is developed in Kide shares, and GitHub is a mirror of them: see
 [kide/README.md](kide/README.md). Don't push to `main` here.
+
+## License
 
 Copyright 2026 Kosti Rytkönen and Kodama contributors. Licensed under either
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
