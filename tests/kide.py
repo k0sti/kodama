@@ -91,7 +91,9 @@ def test(top):
     alice.propose(a, "Alice's change", first)
     change(b / "code.txt", "line 25\n", "line 25 by Bob\n")
     bob.propose(b, "Bob's change", first)
-    second = accept(alice).strip()
+    told = accept(alice)
+    assert "+line 3 by Alice" in told, told
+    second = told.split()[0]
     assert "nothing new" in accept(alice)
     accept(bob)
     both, now = alice.take(main, "both", boss)
@@ -107,7 +109,7 @@ def test(top):
     change(late / "code.txt", "line 9\n", "line 9 by Bob\n")
     bob.propose(late, "Nine too", from_late)
     late_id = bob.newest(bob.share, bob, "proposed")
-    third = accept(alice).strip()
+    third = accept(alice).split()[0]
     told = accept(bob, code=3)
     assert "code.txt (content)" in told, told
     assert boss.newest(main, boss) == third

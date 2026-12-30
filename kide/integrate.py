@@ -197,6 +197,8 @@ def accept(args):
         taken = kide(args.main, "snapshot", "--tree", merged, "-m", proposal["message"], "--name", "main",
                      "--parent", main["id"], "--parent", proposal["id"], "--expect", main["id"],
                      "--by", own, "--signer", args.signer, "--credit", f"{args.sender}:author")[1]
+    # What main got, which a merge can make differ from what was proposed. It is for a person to look over.
+    subprocess.run([KIDE, "-C", args.main, "diff", main["id"], taken["id"]], stdout=sys.stderr, check=True)
     print(taken["id"])
 
 

@@ -54,7 +54,8 @@ integrate.py mirror MAIN BARE_REPO --key "$BOSS" --push REMOTE
 `accept` takes the agent's newest `@proposed`. It refuses with exit code 3 and the reason if there are
 conflicts or a check fails, and then `main` stays as it was. Checks run without network, keys, shares or a
 home folder, on a copy, with the crates that this computer has: whoever brings a new one runs `cargo fetch`.
-Passing checks are not a review: a proposal can change the tests too.
+Passing checks are not a review: a proposal can change the tests too. So `accept` also shows what changed in
+`main`. Look it over: a file that an agent emptied by mistake is no conflict.
 
 `mirror` makes one commit for each state of `main`, on top of the commit that `main` began from. It never
 fetches and never forces, and stops if somebody else has written there. git holds no empty folders.
