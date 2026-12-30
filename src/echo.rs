@@ -284,8 +284,22 @@ pub(crate) struct Workspace {
     pub done: bool,
     /// Held until the script succeeds, so a failed script never reports success.
     pub answer: Option<String>,
+    /// What the tools answered in the script that runs now. The model hasn't read it yet.
+    pub unread: Vec<String>,
+    /// Whether an answer that nobody had read was held back in this turn already, or may go out.
+    pub held_back: bool,
 }
 impl Workspace {
+    /// Models like to end the turn with `finish call(...)` when they only meant to look. Once in a turn they get
+    /// to read such an answer instead.
+    fn hold_back(&mut self, answer: &str) -> bool {
+        let unread = !self.held_back && self.unread.iter().any(|text| text.trim() == answer.trim());
+        if unread {
+            (self.done, self.held_back) = (false, true);
+        }
+        unread
+    }
+
     /// Relay turns only carry messages, so they get no tools.
     fn tools(&self) -> Option<Arc<crate::tools::Tools>> {
         self.tools.clone().filter(|_| !self.relay)
@@ -569,6 +583,9 @@ pub(crate) fn execute(
         return refused(problem + &unavailable);
     }
 
+    if let Some(state) = &workspace {
+        state.lock().unwrap().unread.clear();
+    }
     let run_res = koto.compile_and_run(script);
 
     let mut stdout = captured_stdout
@@ -598,7 +615,22 @@ pub(crate) fn execute(
     match run_res {
         Ok(value) => {
             if let Some(answer) = answer {
-                output(answer);
+                let held_back = workspace
+                    .as_ref()
+                    .is_some_and(|state| state.lock().unwrap().hold_back(&answer));
+                if held_back {
+                    if !stdout.is_empty() && !stdout.ends_with('\n') {
+                        stdout.push('\n');
+                    }
+                    stdout.push_str(
+                        "The finish answer was not sent and your turn goes on: it was a tool's answer that you \
+                         had not read. Read it here and go on with the task. When all is done, finish with your \
+                         own words.\n",
+                    );
+                    stdout.push_str(&answer);
+                } else {
+                    output(answer);
+                }
             }
             let return_value = match value {
                 KValue::Null => None,
@@ -758,26 +790,30 @@ fn perform(
     title: &str,
     args: Value,
 ) -> koto::runtime::Result<KValue> {
-    match act(env, tools, path, title, &args) {
+    let text = match act(env, tools, path, title, &args) {
         Ok(text) if text.len() > MAX_READ_BYTES => {
             // Too much for one answer, so all of it stays as a node.
             let jobs = env
                 .workspace
                 .as_ref()
                 .map(|s| s.lock().unwrap().jobs.clone());
-            Ok(KValue::Str(match jobs {
+            match jobs {
                 Some(jobs) => {
                     let name = path.rsplit('/').next().unwrap_or(path);
                     let node = jobs.keep(name, &Ok(text));
                     let kept = jobs.get(&node).map_err(koto::runtime::Error::from)?;
-                    crate::context::outline(&node, &kept.text).into()
+                    crate::context::outline(&node, &kept.text)
                 }
-                None => truncate_utf8(&text, MAX_READ_BYTES).into(),
-            }))
+                None => truncate_utf8(&text, MAX_READ_BYTES),
+            }
         }
-        Ok(text) => Ok(KValue::Str(text.into())),
-        Err(error) => Err(truncate_utf8(&error, MAX_READ_BYTES).into()),
+        Ok(text) => text,
+        Err(error) => return Err(truncate_utf8(&error, MAX_READ_BYTES).into()),
+    };
+    if let Some(state) = &env.workspace {
+        state.lock().unwrap().unread.push(text.clone());
     }
+    Ok(KValue::Str(text.into()))
 }
 
 /// Make one call, with its activity events and the approval it may need.

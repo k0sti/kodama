@@ -411,6 +411,7 @@ impl AgentSession {
         let (report, opened) = {
             let mut state = self.workspace.lock().unwrap();
             state.done = false;
+            state.held_back = false;
             state.plan.clear();
             (
                 self.strict && !state.relay,
@@ -609,6 +610,10 @@ impl AgentSession {
                 on_tool: tool_sink,
             };
 
+            if round + 1 == self.max_rounds {
+                // There is no round left to read it in.
+                self.workspace.lock().unwrap().held_back = true;
+            }
             let mut feedback = String::new();
             for (idx, block) in blocks.iter().enumerate() {
                 if cancelled.load(Ordering::SeqCst) {

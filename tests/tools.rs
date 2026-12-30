@@ -270,6 +270,23 @@ fn a_call_reaches_the_server_and_returns_its_text() {
 }
 
 #[test]
+fn an_answer_that_nobody_has_read_does_not_end_the_turn() {
+    let finish = "finish call 'tools/mcp/demo/echo', {text: 'hi'}";
+    let seen = |run: &Run| run.model.seen.lock().unwrap().len();
+    let first = run(&[finish, "finish 'It says hi'"], LONG, None);
+    let feedback = first.feedback(0);
+    assert!(feedback.contains("your turn goes on"), "{feedback}");
+    assert!(feedback.contains(r#"heard {"text":"hi"}"#), "{feedback}");
+    assert_eq!((seen(&first), first.stop), (2, StopReason::EndTurn));
+
+    // Who insists may, and own words about it go out at once.
+    let again = run(&[finish, finish, "finish 'too late'"], LONG, None);
+    assert_eq!((seen(&again), again.stop), (2, StopReason::EndTurn));
+    let own = "r = call 'tools/mcp/demo/echo', {text: 'hi'}\nfinish 'It says {r}'";
+    assert_eq!(seen(&run(&[own, "finish 'too late'"], LONG, None)), 1);
+}
+
+#[test]
 fn a_script_with_a_forbidden_tool_does_nothing_at_all() {
     let run = run(
         &[
