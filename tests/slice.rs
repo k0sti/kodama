@@ -1023,6 +1023,28 @@ fn target_rejects_bad_pairs_and_truncation() {
 }
 
 #[test]
+fn of_several_scripts_the_first_runs_and_the_model_is_told() {
+    use kodama::agent::AgentSession;
+    let dir = TempDir::new("several");
+    let mock = MockClient::new(vec![
+        "```echo\ncreate 'a.md', 'one'\n```\n\n```echo\ncreate 'b.md', 'two'\n```\n```echo\nfinish 'both'\n```",
+        "```echo\nplan 2, 'Look', 'Write'\ntarget 'c.md', 'create'\n```\n```file\nthree\n```",
+        "```echo\nfinish 'done'\n```",
+    ]);
+    let mut session = AgentSession::new(dir.0.clone(), mock.clone()).echo_only();
+    session
+        .run_turn("write", Arc::new(AtomicBool::new(false)), Arc::new(|_| {}))
+        .unwrap();
+    let text = |name| fs::read_to_string(dir.0.join(name)).ok();
+    assert_eq!(text("a.md").as_deref(), Some("one"));
+    assert_eq!(text("b.md"), None, "a later step waits for the result");
+    assert_eq!(text("c.md").as_deref(), Some("three\n"));
+    let seen = mock.seen_messages.lock().unwrap();
+    let last = format!("{:?}", seen[1]);
+    assert!(last.contains("Only the first echo block") && !last.contains("b.md"));
+}
+
+#[test]
 fn target_is_single_use_and_reuses_versioned_edits() {
     let dir = target_turn(&[
         "```echo\ntarget 'x', 'create'\ntarget 'leak', 'create'\n```\n```file\none\n```",

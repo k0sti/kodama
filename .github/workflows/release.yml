@@ -1,0 +1,58 @@
+name: Release
+
+# A tag such as v0.1.0 publishes a release. Started by hand it only builds.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { name: kodama-linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { name: kodama-linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: kodama-mac-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: kodama-mac-x86_64, os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: |
+          mkdir out
+          cp target/${{ matrix.target }}/release/kodama out/${{ matrix.name }}
+          strip out/${{ matrix.name }}
+      - if: matrix.name != 'kodama-mac-x86_64'
+        run: out/${{ matrix.name }} --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - run: |
+          cd out
+          sha256sum kodama-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Kodama $GITHUB_REF_NAME" \
+            --notes "Try it: https://github.com/$GITHUB_REPOSITORY/blob/main/TRY.md" kodama-* SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

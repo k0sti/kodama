@@ -58,6 +58,10 @@ fn main() -> ExitCode {
                 })
             }
         }
+        Some("key") if args.len() == 1 => save_key().unwrap_or_else(|err| {
+            eprintln!("[kodama] error: {err}");
+            ExitCode::FAILURE
+        }),
         Some("nexus") if args.len() == 1 => kodama::nexus::run(),
         _ => {
             eprintln!("Unknown arguments. Use `kodama --help` for usage.");
@@ -72,6 +76,7 @@ fn print_usage() {
          \n\
          Usage:\n\
            kodama --version\n\
+           kodama key    save the model provider's key, read from standard input\n\
            kodama render [--root DIR] --view FILE\n\
            kodama run [--root DIR] [--no-commands] [--mcp FILE] [--rounds N] [OPTIONS] TASK\n\
            kodama acp [--echo-only | --no-tools] [OPTIONS]\n\
@@ -137,19 +142,47 @@ impl Options {
     }
 
     fn client(self) -> Result<Arc<TogetherClient>, String> {
+        let budget = Budget::new(self.max_usd);
+        if let Some(mut config) = TogetherConfig::local(&self.model, budget.clone()) {
+            config.temperature = Some(0.2);
+            return Ok(Arc::new(TogetherClient::new(config)));
+        }
         let key_path = match self.key_file {
             Some(path) => path,
             None => SecretKey::default_path()?,
         };
+        if !key_path.exists() {
+            return Err(format!(
+                "there is no model key in {}.\n\
+                 Save one from https://api.together.ai with `kodama key`, or use a model on this \
+                 computer for free: --model local/NAME, with a name that `ollama list` shows",
+                key_path.display()
+            ));
+        }
         Ok(Arc::new(TogetherClient::new(TogetherConfig {
             base_url: self.base_url,
             model: self.model,
             api_key: SecretKey::from_file(&key_path)?,
-            budget: Budget::new(self.max_usd),
+            budget,
             max_tokens: None,
             temperature: Some(0.2),
         })))
     }
+}
+
+/// Keep the provider's key for later runs.
+fn save_key() -> Result<ExitCode, String> {
+    eprintln!("Paste your key from https://api.together.ai and press Enter:");
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let path = SecretKey::default_path()?;
+    SecretKey::from_string(line)?
+        .save(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!("Saved in {}.", path.display());
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Model calls for a task that nobody continues. Money is the real limit: an

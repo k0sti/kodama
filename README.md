@@ -299,7 +299,8 @@ than its boss has. Its budget is part of the boss's budget. `again h, 'task'`
 continues it. `judge` adds to `agents/track-record.md`, which shows how each
 model did on each kind of task. A model named `local/NAME` runs on an
 OpenAI-style server at `KODAMA_LOCAL_URL` (Ollama's address by default), costs
-nothing and never receives the provider's key.
+nothing and never receives the provider's key. `--model local/NAME`
+makes it the main model, and then no key is needed.
 
 `ask 'question'` is a single model call without context, and
 `ask_as 'question', {ok: 'bool', files: ['text']}` returns exactly those fields.

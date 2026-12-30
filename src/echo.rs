@@ -189,10 +189,10 @@ pub(crate) fn parse_reply(text: &str) -> EchoReply {
         }
     }
 
-    let target = reply
-        .scripts
-        .iter()
-        .any(|script| script.trim_start().starts_with("target "));
+    let target = reply.scripts.iter().any(|script| {
+        let mut lines = script.lines();
+        lines.any(|line| line.trim_start().starts_with("target "))
+    });
     if target != reply.file.is_some()
         || matches!(active, Some((_, _, Fence::Script | Fence::File)))
         || reply.file.is_some() && reply.scripts.len() != 1
@@ -200,6 +200,22 @@ pub(crate) fn parse_reply(text: &str) -> EchoReply {
         return EchoReply::default();
     }
     reply
+}
+
+/// The first script of a reply that has several, with the text up to its end.
+/// None if it needs a file block, since where that ends would be a guess.
+pub(crate) fn first_script(text: &str) -> Option<(String, &str)> {
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        end += line.len();
+        if line.trim_start().starts_with("```") {
+            let mut scripts = parse_reply(&text[..end]).scripts;
+            if !scripts.is_empty() {
+                return Some((scripts.remove(0), &text[..end]));
+            }
+        }
+    }
+    None
 }
 
 /// In-memory `KotoFile` capturing Koto `print` output so ACP stdout is never polluted.

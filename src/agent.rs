@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 use crate::budget::BudgetSnapshot;
 use crate::echo::background::{self, Rights};
-use crate::echo::{EchoConfig, Found, ToolEvent, ToolSink, Workspace, execute, parse_reply};
+use crate::echo::{
+    EchoConfig, Found, ToolEvent, ToolSink, Workspace, execute, first_script, parse_reply,
+};
 use crate::prompt::system_prompt;
 use crate::together::{ChatClient, ChatError, ChatEvent, ChatMessage};
 
@@ -539,7 +541,7 @@ impl AgentSession {
             } else {
                 parse_reply(&assistant_text)
             };
-            let blocks = reply.scripts;
+            let mut blocks = reply.scripts;
             let mut file = reply.file;
             if response.truncated && !self.strict {
                 self.messages.pop();
@@ -547,6 +549,18 @@ impl AgentSession {
                     "\n[Kodama] Output limit reached. No commands from this response ran.".into(),
                 ));
                 return Ok(StopReason::MaxTurnRequests);
+            }
+            // Models like to write the next steps too, before they have seen a result.
+            let mut dropped = false;
+            if self.strict
+                && !response.truncated
+                && blocks.len() != 1
+                && let Some((script, kept)) = first_script(&assistant_text)
+            {
+                if let Some(message) = self.messages.last_mut() {
+                    message.content = kept.into();
+                }
+                (blocks, file, dropped) = (vec![script], None, true);
             }
             if self.strict && blocks.len() != 1 {
                 self.messages.pop();
@@ -572,7 +586,7 @@ impl AgentSession {
                 let retry = if response.truncated {
                     "Output limit reached. Nothing in that response ran. Start again with just the first small action (<200 tokens), close the echo fence and wait. Split files across create and append calls."
                 } else {
-                    "Expected exactly one complete fenced echo block. Nothing in that response ran. Return one closed block under 500 tokens. Use finish for a plain answer."
+                    "Expected exactly one complete fenced echo block. Nothing in that response ran and no file was changed. Do that step again in one closed block under 500 tokens, and write long files in parts with create and append. Only an answer that needed no work goes straight to finish."
                 };
                 self.messages.push(ChatMessage::user(retry));
                 continue;
@@ -655,6 +669,9 @@ impl AgentSession {
                 }
             }
 
+            if dropped {
+                feedback.push_str("Only the first echo block of your reply ran. The others did not, so do those steps now, one block in each reply.\n");
+            }
             let snap = self.client.budget().snapshot();
             feedback.push_str(&format!(
                 "[Budget: spent ${:.6} / ${:.2}, remaining ${:.6}]\n",

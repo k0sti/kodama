@@ -84,6 +84,26 @@ impl SecretKey {
             .join("together-api-key"))
     }
 
+    /// Save the key where only this user reads it.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        if let Some(folder) = path.parent() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(folder)?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        writeln!(file, "{}", self.0)
+    }
+
     fn as_str(&self) -> &str {
         &self.0
     }
@@ -209,6 +229,31 @@ pub struct TogetherConfig {
     pub budget: Budget,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+}
+
+impl TogetherConfig {
+    /// Use the model server on this computer. The provider's key must never reach it.
+    fn go_local(&mut self) {
+        self.base_url =
+            std::env::var("KODAMA_LOCAL_URL").unwrap_or_else(|_| DEFAULT_LOCAL_URL.to_string());
+        self.api_key = SecretKey("local".into());
+    }
+
+    /// A `local/NAME` model, which costs nothing and needs no key. None for other names.
+    pub fn local(model: &str, budget: Budget) -> Option<Self> {
+        model.starts_with(LOCAL_PREFIX).then(|| {
+            let mut config = Self {
+                base_url: String::new(),
+                model: model.into(),
+                api_key: SecretKey(String::new()),
+                budget,
+                max_tokens: None,
+                temperature: None,
+            };
+            config.go_local();
+            config
+        })
+    }
 }
 
 pub struct TogetherClient {
@@ -593,10 +638,7 @@ impl ChatClient for TogetherClient {
             && model != config.model
         {
             if model.starts_with(LOCAL_PREFIX) {
-                config.base_url = std::env::var("KODAMA_LOCAL_URL")
-                    .unwrap_or_else(|_| DEFAULT_LOCAL_URL.to_string());
-                // The provider's key must never reach another server.
-                config.api_key = SecretKey("local".into());
+                config.go_local();
             } else if config.model.starts_with(LOCAL_PREFIX) {
                 return Err(format!("only local models are available, not '{model}'"));
             } else if !ModelPricing::known(model) {
