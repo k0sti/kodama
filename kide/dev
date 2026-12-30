@@ -1,0 +1,42 @@
+#!/bin/sh
+# Kodama's development over Kide on this computer. See README.md beside this file.
+set -eu
+top=${KODAMA_KIDE:-$HOME/kodama-kide}
+keys=${KODAMA_KIDE_KEYS:-$HOME/.config/kodama/secrets}
+push=${KODAMA_KIDE_PUSH-git@github.com:k0sti/kodama.git}
+export KIDE="$top/bin/kide" KODAMA="$top/bin/kodama"
+agents="$KIDE sign $keys/kide-agents.key"
+integrator="$KIDE sign $keys/kide-integrator.key"
+tool() { python3 "$top/bin/integrate.py" "$@"; }
+
+usage() { echo "usage: dev work|take|propose|diff|accept NAME ..., see kide/README.md" >&2; exit 2; }
+[ $# -ge 2 ] || usage
+what=$1 name=$2; shift 2
+case $name in *[!a-z0-9-]*|'') echo "a name has only a-z, 0-9 and -" >&2; exit 2;; esac
+share=$top/agents/$name work=$top/work/$name
+by=$($integrator pubkey) own=$($agents pubkey)
+newest() { "$KIDE" -C "$1" show "@$2" --by "$3" --json | jq -r .id; }
+[ -d "$share/.kide" ] || { case $what in work|take) mkdir -p "$top/agents"; tool share "$share" >&2;; esac; }
+
+case $what in
+work) tool work "$top/main" "$share" --by "$by" --signer "$agents" "$@";;
+take)
+    [ ! -e "$work" ] || { echo "$work is there already; propose it or remove it" >&2; exit 1; }
+    main=$(newest "$top/main" main "$by")
+    "$KIDE" -C "$share" fetch "$top/main" "$main" >&2
+    mkdir -p "$top/work"
+    "$KIDE" -C "$share" checkout "$main" "$work" >&2
+    echo "$main" > "$work.parent"
+    echo "$work";;
+propose)
+    [ $# = 1 ] || usage
+    "$KIDE" -C "$share" snapshot --tree "$work" -m "$1
+
+Agent: $name" --name proposed --parent "$(cat "$work.parent")" --signer "$agents" --json | jq -r .id > "$work.new"
+    mv "$work.new" "$work.parent"; cat "$work.parent";;
+diff) "$KIDE" -C "$share" diff "$(newest "$share" proposed "$own")";;
+accept)
+    tool accept "$top/main" "$top/integrator" "$share" --from "$own" --signer "$integrator"
+    tool mirror "$top/main" "$top/git" --key "$by" ${push:+--push "$push"};;
+*) usage;;
+esac

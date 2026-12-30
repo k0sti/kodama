@@ -25,6 +25,23 @@ proposed --parent MAIN_ID`. After a conflict, `merge` into an empty folder and g
 is one waiting proposal at a time, so `drop` one that is given up. Always name the integrator's key with
 `--by`: anybody can label a snapshot `main`.
 
+## On studio
+
+`dev` knows where everything is: `~/kodama-kide`, with the programs in `bin/`, `main`, the integrator's private
+share, `agents/NAME`, `work/NAME` and the bare git repository. The two keys are in
+`~/.config/kodama/secrets`: one signs for all of Kodama's agents, the other only `main`.
+
+```sh
+dev work NAME [-m MESSAGE] TASK     # a Kodama agent does it and proposes the result
+dev take NAME                       # or: the newest main in work/NAME, to change it yourself
+dev propose NAME MESSAGE            #     and propose that folder
+dev diff NAME                       # what NAME proposes
+dev accept NAME                     # check it, take it into main and push the mirror to GitHub
+```
+
+Don't push to `main` on GitHub: the mirror stops if anything else is there. `bin/` holds copies, so that a
+change to the integrator counts only once a person or their agent has read it and copied it there.
+
 ## The integrator
 
 ```sh

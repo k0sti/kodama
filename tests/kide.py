@@ -181,6 +181,7 @@ def test(top):
     work(alice, "sed -i 's/line 12$/line 12 by Alice/' code.txt", "--anew")
     work(bob, "sed -i 's/line 12$/line 12 by Bob/' code.txt", "--anew")
     accept(alice)
+    assert json.loads(run(KIDE, "-C", main, "show", "@main", "--by", boss.key, "--json"))["message"] == "The task\n\nAgent: alice"
     assert "code.txt (content)" in accept(bob, code=3)
     # He is told what to settle, and goes on from what he had.
     assert "code.txt (content)" in work(bob, "cat; sed -i '/^<<<<<<</d;/^=======/d;/^>>>>>>>/d;/^|||||||/,/^line 12$/d' code.txt")

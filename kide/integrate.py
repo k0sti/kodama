@@ -10,6 +10,7 @@
 `start` and `accept` need --signer COMMAND, which signs main. `work` needs the agent's --signer, and `work --by`
 and `mirror --key` the public key of main's signer in hex. KIDE and KODAMA are the programs, if they aren't on
 the path. See README.md and DESIGN.md beside this file.
+One key may sign for several agents: the message names the agent, after its share's folder.
 Exit codes: 0 done, 1 failed, 3 refused: the agent has to change something, 4 main moved meanwhile.
 """
 import argparse
@@ -157,7 +158,7 @@ def work(args):
         done = subprocess.run(command, input=ask.encode(), stdout=sys.stderr, timeout=LONGEST)
         if done.returncode:
             raise Failed(f"the agent didn't finish; what it did is in {tree}")
-        made = kide(args.agent, "snapshot", "--tree", tree, "-m", args.message or args.task, "--name", "proposed",
+        made = kide(args.agent, "snapshot", "--tree", tree, "-m", f"{args.message or args.task}\n\nAgent: {args.agent.resolve().name}", "--name", "proposed",
                     *(x for p in parents for x in ("--parent", p)), "--signer", args.signer)[1]
         if made["tree"] == main["tree"]:
             kide(args.agent, "drop", made["id"])
