@@ -173,7 +173,35 @@ def test(top):
     run(KIDE, "-C", main, "checkout", second, top / "earlier")
     assert "by Bob" not in (top / "earlier/code.txt").read_text()
 
+    # An agent is started on the newest main, in a sandbox, and never signs anything itself.
+    def work(who, command, *more, code=0):
+        return tool("work", main, who.share, "The task", "--by", boss.key, "--signer", who.signer,
+                    "--run", command, *more, code=code)
+
+    work(alice, "sed -i 's/line 12$/line 12 by Alice/' code.txt", "--anew")
+    work(bob, "sed -i 's/line 12$/line 12 by Bob/' code.txt", "--anew")
+    accept(alice)
+    assert "code.txt (content)" in accept(bob, code=3)
+    # He is told what to settle, and goes on from what he had.
+    assert "code.txt (content)" in work(bob, "cat; sed -i '/^<<<<<<</d;/^=======/d;/^>>>>>>>/d;/^|||||||/,/^line 12$/d' code.txt")
+    accept(bob)
+    done, now = alice.take(main, "done", boss)
+    text = (done / "code.txt").read_text()
+    assert "line 12 by Alice\n" in text and "line 12 by Bob\n" in text and "<<<" not in text and "|||" not in text, text
+    # A refused proposal is mended by going on from it.
+    work(alice, "sed -i '/line 0/d' code.txt")
+    assert "`./run` failed" in accept(alice, code=3)
+    work(alice, "sed -i '1i line 0 again' code.txt")
+    accept(alice)
+    now = boss.newest(main, boss)
+    assert "changed nothing" in work(bob, "true", code=1)
+    assert "didn't finish" in work(bob, "echo half > half; exit 1", code=1)
+    for reach in (f"cat {top}/bob.key", f"ls {main}", f"ls {Path.home()}"):
+        assert "didn't finish" in work(bob, reach, code=1)
+    assert "nothing new" in accept(bob) and boss.newest(main, boss) == now
+
 
 with tempfile.TemporaryDirectory(prefix="kodama-kide-") as tmp:
+    os.environ["TMPDIR"] = tmp  # where an agent's folder stays if it fails
     test(Path(tmp))
 print("ok")

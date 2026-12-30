@@ -70,4 +70,7 @@ conflicting change and one with failing checks are refused and leave `main` as i
 write to `main` fails, and a snapshot that it labels `main` itself is never taken for it.
 An earlier snapshot can be restored, and the GitHub mirror shows each snapshot of `main` as a commit.
 
-`tests/kide.py` shows all of this with a script in place of the agents. Real agents come next.
+`tests/kide.py` shows all of this with a script in place of the agents. On 2026-12-30 two real Kodama agents
+also did it on studio with trial keys: they fixed two flaws in the command line at the same time, and the one
+who was late was refused, settled the conflict and was taken. What is left is lasting keys and shares, and
+moving development there.

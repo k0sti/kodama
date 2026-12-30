@@ -120,8 +120,8 @@ kodama run --root ~/project --max-usd 0.10 "Find why the parser test fails and f
 It works without a person, prints the answer to standard output and lists its
 actions on standard error. It may run commands with your own access. Use
 `--no-commands` to leave them out, or a [rules file](#a-persons-rules). A rule
-that asks for approval refuses here. The exit status is 0 only when the agent
-finished. Use `-` as the task to read it from standard input.
+that asks for approval refuses here. It may call the model 50 times, or as often
+as `--rounds N` says. The exit status is 0 only when the agent finished. Use `-` as the task to read it from standard input.
 
 `--mcp FILE` gives it [MCP](#mcp-tools) servers, from a file as many editors
 keep them: `{"mcpServers": {"name": {"command": "…", "args": […], "env": {…}}}}`,

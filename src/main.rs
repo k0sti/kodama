@@ -46,17 +46,31 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Some("acp" | "--acp") => match run_acp(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("[kodama] error: {err}");
-                ExitCode::FAILURE
+        Some("acp" | "--acp") => {
+            if wants_help(&args[1..]) {
+                print_usage();
+                ExitCode::SUCCESS
+            } else {
+                match run_acp(&args[1..]) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("[kodama] error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
             }
-        },
-        Some("run") => run_task(&args[1..]).unwrap_or_else(|err| {
-            eprintln!("[kodama] error: {err}");
-            ExitCode::FAILURE
-        }),
+        }
+        Some("run") => {
+            if wants_help(&args[1..]) {
+                print_usage();
+                ExitCode::SUCCESS
+            } else {
+                run_task(&args[1..]).unwrap_or_else(|err| {
+                    eprintln!("[kodama] error: {err}");
+                    ExitCode::FAILURE
+                })
+            }
+        }
         Some("nexus") if args.len() == 1 => kodama::nexus::run(),
         _ => {
             eprintln!("Unknown arguments. Use `kodama --help` for usage.");
@@ -72,7 +86,7 @@ fn print_usage() {
          Usage:\n\
            kodama --version\n\
            kodama render --root DIR --view FILE\n\
-           kodama run [--root DIR] [--no-commands] [--mcp FILE] [OPTIONS] TASK\n\
+           kodama run [--root DIR] [--no-commands] [--mcp FILE] [--rounds N] [OPTIONS] TASK\n\
            kodama acp [--echo-only | --no-tools] [OPTIONS]\n\
          \n\
          Options: [--model <id>] [--key-file <path>] [--base-url <url>] [--max-usd <amount>]\n\
@@ -82,6 +96,11 @@ fn print_usage() {
            Hard spend cap: ${HARD_SPEND_CAP_USD:.2} total (cannot be raised by CLI flags)",
         kodama::VERSION
     );
+}
+
+/// Whether a subcommand was asked for usage instead of being run.
+fn wants_help(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("--help" | "-h"))
 }
 
 /// Which model to use and how much it may spend.
@@ -115,9 +134,15 @@ impl Options {
             "--key-file" => self.key_file = Some(value()?.into()),
             "--max-usd" => {
                 let raw = value()?;
-                self.max_usd = raw
+                let amount: f64 = raw
                     .parse()
                     .map_err(|e| format!("invalid --max-usd value '{raw}': {e}"))?;
+                if !amount.is_finite() || amount < 0.0 {
+                    return Err(format!(
+                        "invalid --max-usd value '{raw}': must be a finite number of 0 or more"
+                    ));
+                }
+                self.max_usd = amount;
             }
             _ => return Ok(false),
         }
@@ -140,18 +165,30 @@ impl Options {
     }
 }
 
+/// Model calls for a task that nobody continues. Money is the real limit: an
+/// agent that is cut off can't see how its last checks went.
+const RUN_ROUNDS: usize = 50;
+
 /// Do one task without a person and print the answer. Actions go to stderr.
 fn run_task(args: &[String]) -> Result<ExitCode, String> {
     let mut options = Options::new();
     let mut root = PathBuf::from(".");
     let mut commands = true;
     let mut servers = None;
+    let mut rounds = RUN_ROUNDS;
     let mut task = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--root" => root = rest.next().ok_or("--root requires a value")?.into(),
             "--no-commands" => commands = false,
+            "--rounds" => {
+                let raw = rest.next().ok_or("--rounds requires a value")?;
+                rounds =
+                    raw.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+                        format!("invalid --rounds value '{raw}': must be 1 or more")
+                    })?;
+            }
             "--mcp" => servers = Some(PathBuf::from(rest.next().ok_or("--mcp requires a file")?)),
             flag if flag.starts_with("--") => {
                 if !options.take(flag, &mut rest)? {
@@ -182,7 +219,9 @@ fn run_task(args: &[String]) -> Result<ExitCode, String> {
         let policy = kodama::policy::Policy::load(std::path::Path::new(&path));
         tools = tools.with_policy(policy, None);
     }
-    let mut agent = AgentSession::new(root, client.clone()).with_tools(Arc::new(tools));
+    let mut agent = AgentSession::new(root, client.clone())
+        .with_tools(Arc::new(tools))
+        .with_max_rounds(rounds);
     agent = agent.echo_only();
     if commands {
         agent = agent.with_commands();

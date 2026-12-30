@@ -9,17 +9,21 @@ snapshots (folder format 9); `KIDE` names the program if it isn't on the path.
 
 ```sh
 integrate.py share ~/alice                      # once: a share that leaves build output alone
-kide -C ~/alice fetch MAIN                      # the newest main and its history
-kide -C ~/alice checkout "$(kide -C ~/alice show @main --by "$BOSS" --json | jq -r .id)" ~/work
-# change and check ~/work
-kide -C ~/alice snapshot --tree ~/work -m 'What it does' --name proposed --parent MAIN_ID --signer "$SIGNER"
+integrate.py work MAIN ~/alice --by "$BOSS" --signer "$SIGNER" -m 'What it does' 'The task'
 ```
 
-- Always name the integrator's key with `--by`. Anybody can label a snapshot `main`.
-- If `main` changed the same places, `fetch` it, `merge` your proposal with it into an empty folder, settle
-  what is marked and propose that, with both as `--parent`.
-- To begin anew after a refusal, `drop` the old proposal first. There is one at a time.
-- `SIGNER` is a command that signs for the agent. Keep the key itself out of the agent's reach.
+`work` checks out the newest `main`, lets Kodama do the task there and proposes the result. The agent runs in
+a sandbox with that folder, the network and the model provider's key (`--max-usd`, 0.25 at first). It sees no
+other key, share or home folder, and `SIGNER` signs outside, after it has finished. It could still send the
+provider's key somewhere, so use one with a low limit. If it fails, its folder stays and the message says where.
+
+Refused? Give the reason as the next task. `work` goes on from the waiting proposal, brings in the newest
+`main` and tells the agent which conflicts to settle. `--anew` drops the proposal and begins again.
+
+Anything else that can use `kide` may take part too: `fetch` main, `checkout`, change, `snapshot --name
+proposed --parent MAIN_ID`. After a conflict, `merge` into an empty folder and give both as `--parent`. There
+is one waiting proposal at a time, so `drop` one that is given up. Always name the integrator's key with
+`--by`: anybody can label a snapshot `main`.
 
 ## The integrator
 

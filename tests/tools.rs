@@ -76,7 +76,8 @@ fn connect_after(
     let seen = log.clone();
     thread::spawn(move || {
         thread::sleep(startup);
-        for line in BufReader::new(requests).lines() {
+        let mut lines = BufReader::new(requests).lines();
+        while let Some(line) = lines.next() {
             let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
             seen.lock().unwrap().push(message.clone());
             if message["method"].is_null() || message["id"].is_null() {
@@ -109,6 +110,10 @@ fn connect_after(
                         // The client must answer this while its own call waits.
                         let ping = json!({"jsonrpc":"2.0","id":"p1","method":"ping"});
                         writeln!(replies, "{ping}").unwrap();
+                        let pong = lines.next().unwrap().unwrap();
+                        seen.lock()
+                            .unwrap()
+                            .push(serde_json::from_str(&pong).unwrap());
                         reply["result"] = text(format!("heard {}", params["arguments"]));
                     }
                     "fail" => {

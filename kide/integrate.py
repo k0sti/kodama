@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Takes what agents propose into Kodama's main, which lives in Kide snapshots.
+"""Lets agents work on Kodama, and takes what they propose into its main, which lives in Kide snapshots.
 
     integrate.py share DIR                     make a share that leaves build output alone
     integrate.py start MAIN GIT_REPO           the first snapshot of main, from the repository's last commit
+    integrate.py work MAIN AGENT --by KEY TASK   an agent does a task on the newest main, and it is proposed
     integrate.py accept MAIN PRIVATE AGENT --from KEY   merge an agent's newest @proposed, if the checks pass
     integrate.py mirror MAIN BARE_REPO [--push REMOTE]  one git commit for each new snapshot of main
 
-`start` and `accept` need --signer COMMAND, which signs main. `mirror` needs --key, the public key of that
-signer in hex. KIDE is the kide program, if it isn't on the path. See README.md and DESIGN.md beside this file.
+`start` and `accept` need --signer COMMAND, which signs main. `work` needs the agent's --signer, and `work --by`
+and `mirror --key` the public key of main's signer in hex. KIDE and KODAMA are the programs, if they aren't on
+the path. See README.md and DESIGN.md beside this file.
 Exit codes: 0 done, 1 failed, 3 refused: the agent has to change something, 4 main moved meanwhile.
 """
 import argparse
@@ -25,7 +27,13 @@ import tempfile
 KIDE = os.environ.get("KIDE", "kide")
 IGNORE = [".git", "target", "result", "result-*", ".direnv", ".env", ".env.*"]
 CHECKS = ["cargo fmt --all -- --check", "cargo clippy --locked --all-targets -- -D warnings", "cargo test --locked"]
-LONGEST = 1800  # seconds for each check
+LONGEST = 1800  # seconds for each check and for each agent's turn
+ASK = """You work on the sources in this folder, on your own: nobody can answer questions. There is no git here
+and no package can be downloaded. When you finish, the folder is proposed as it is, and taken if these pass:
+{checks}
+Run them before you finish. Change only what the task needs.
+{conflicts}
+The task: {task}"""
 
 
 class Failed(Exception):
@@ -75,9 +83,9 @@ def start(args):
     print(first["id"])
 
 
-def sandbox(folder, command):
-    """Runs a check on code that somebody else wrote. It sees that folder, the tools and the packages that are
-    here already: no keys, no shares, no home folder and no network."""
+def sandbox(folder, *more):
+    """The start of a command that runs what somebody else wrote. It sees that folder, the tools and the packages
+    that are here already: no keys, no shares, no home folder and, without `more`, no network."""
     box = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/home/check"]
     for at in ("/nix/store", "/run/current-system", "/usr", "/bin", "/lib", "/lib64"):
@@ -91,15 +99,73 @@ def sandbox(folder, command):
     path = ":".join(dict.fromkeys([*tools, "/run/current-system/sw/bin", "/usr/bin", "/bin"]))
     for name, value in (("PATH", path), ("HOME", "/home/check"), ("CARGO_NET_OFFLINE", "true")):
         box += ["--setenv", name, value]
-    box += ["--bind", folder, "/src", "--chdir", "/src", "--", "sh", "-c", command]
+    return ["nice", *box, *more, "--bind", folder, "/src", "--chdir", "/src", "--"]
+
+
+def check(folder, command):
     try:
-        done = subprocess.run(["nice", *box], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, timeout=LONGEST)
+        done = subprocess.run([*sandbox(folder), "sh", "-c", command], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=LONGEST)
     except subprocess.TimeoutExpired:
         raise Refused(f"`{command}` took longer than {LONGEST} s") from None
     if done.returncode:
         told = done.stdout.decode(errors="replace").splitlines()[-40:]
         raise Refused(f"`{command}` failed:\n" + "\n".join("  " + line for line in told))
+
+
+def kodama(folder, max_usd):
+    """Kodama in the sandbox. It reaches the network and the model provider's key, and nothing else of ours."""
+    program = os.path.realpath(shutil.which(os.environ.get("KODAMA", "kodama")) or "kodama")
+    key = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "kodama/secrets/together-api-key"
+    more = ["--share-net", "--ro-bind", program, "/run/kodama", "--ro-bind", key, "/run/provider-key"]
+    for at in ("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
+        if os.path.exists(at):
+            more += ["--ro-bind", os.path.realpath(at), at]
+    return [*sandbox(folder, *more), "/run/kodama", "run", "--key-file", "/run/provider-key",
+            "--max-usd", str(max_usd), "-"]
+
+
+def work(args):
+    own = key_of(args.signer)
+    main = newest(args.main, "main", args.by)
+    kide(args.agent, "fetch", args.main, main["id"])
+    taken = {s["id"] for s in kide(args.agent, "snapshots", main["id"])[1]}
+    waiting = [s for s in kide(args.agent, "snapshots")[1]
+               if (s["name"], s["signer"]) == ("proposed", own) and s["id"] not in taken]
+    if waiting and args.anew:
+        kide(args.agent, "drop", *(s["id"] for s in waiting))
+        waiting = []
+    # Outside a `with`, so that what the agent did is still there if something fails.
+    top = Path(tempfile.mkdtemp(prefix="kodama-work-"))
+    tree, parents, conflicts = top / "tree", [main["id"]], ""
+    try:
+        if waiting:
+            old = newest(args.agent, "proposed", own)["id"]
+            if main["id"] in {s["id"] for s in kide(args.agent, "snapshots", old)[1]}:
+                kide(args.agent, "checkout", old, tree)
+                parents = [old]
+            else:
+                _, result = kide(args.agent, "merge", old, main["id"], tree, may=(3,))
+                parents = [old, main["id"]]
+                if result["conflicts"]:
+                    conflicts = "\nOthers changed the same places meanwhile. Settle these so that both changes hold:\n"
+                    conflicts += "".join(f"  {c['path']} ({c['kind']})\n" for c in result["conflicts"])
+        else:
+            kide(args.agent, "checkout", main["id"], tree)
+        ask = ASK.format(checks="\n".join("  " + c for c in CHECKS), conflicts=conflicts, task=args.task)
+        command = [*sandbox(tree), "sh", "-c", args.run_instead] if args.run_instead else kodama(tree, args.max_usd)
+        done = subprocess.run(command, input=ask.encode(), stdout=sys.stderr, timeout=LONGEST)
+        if done.returncode:
+            raise Failed(f"the agent didn't finish; what it did is in {tree}")
+        made = kide(args.agent, "snapshot", "--tree", tree, "-m", args.message or args.task, "--name", "proposed",
+                    *(x for p in parents for x in ("--parent", p)), "--signer", args.signer)[1]
+        if made["tree"] == main["tree"]:
+            kide(args.agent, "drop", made["id"])
+            raise Failed(f"the agent changed nothing; its folder is {tree}")
+    except subprocess.TimeoutExpired:
+        raise Failed(f"the agent took longer than {LONGEST} s; what it did is in {tree}") from None
+    shutil.rmtree(top)
+    print(made["id"])
 
 
 def accept(args):
@@ -125,7 +191,7 @@ def accept(args):
         # A check may change files, so what is recorded is never what it ran in.
         shutil.copytree(merged, copy, symlinks=True)
         for command in args.check or CHECKS:
-            sandbox(copy, command)
+            check(copy, command)
         kide(args.main, "fetch", args.private, proposal["id"])
         taken = kide(args.main, "snapshot", "--tree", merged, "-m", proposal["message"], "--name", "main",
                      "--parent", main["id"], "--parent", proposal["id"], "--expect", main["id"],
@@ -226,6 +292,14 @@ def run():
 
     command(share, "dir")
     command(start, "main", "repo").add_argument("--signer", required=True)
+    working = command(work, "main", "agent")
+    working.add_argument("task")
+    working.add_argument("--by", required=True, metavar="KEY", help="who signs main, in hex")
+    working.add_argument("--signer", required=True)
+    working.add_argument("-m", "--message", help="what the proposal says that it does, instead of the task")
+    working.add_argument("--anew", action="store_true", help="drop a waiting proposal instead of going on from it")
+    working.add_argument("--max-usd", type=float, default=0.25)
+    working.add_argument("--run", dest="run_instead", metavar="COMMAND", help="instead of Kodama, without network")
     taking = command(accept, "main", "private", "agent")
     taking.add_argument("--signer", required=True)
     taking.add_argument("--from", dest="sender", required=True, metavar="KEY", help="who signs the proposal, in hex")
