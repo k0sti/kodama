@@ -27,8 +27,8 @@ impl ModelPricing {
         output_per_million: 1.20,
     };
 
-    /// Models on the person's own machine, named `local/MODEL`.
-    pub const LOCAL: Self = Self {
+    /// Models on the person's own machine, named `local/MODEL`, and those that OpenRouter gives for nothing.
+    pub const FREE: Self = Self {
         input_per_million: 0.0,
         cached_input_per_million: 0.0,
         output_per_million: 0.0,
@@ -43,7 +43,8 @@ impl ModelPricing {
     /// Returns known Together AI pricing for a model id, defaulting to DeepSeek V4.1 Flash.
     pub fn for_model(model: &str) -> Self {
         match model {
-            local if local.starts_with(LOCAL_PREFIX) => Self::LOCAL,
+            local if local.starts_with(LOCAL_PREFIX) => Self::FREE,
+            free if free.ends_with(":free") || free == "openrouter/free" => Self::FREE,
             "deepseek-ai/DeepSeek-V4.1-Flash-1214" => Self {
                 input_per_million: 0.24,
                 cached_input_per_million: 0.0048,

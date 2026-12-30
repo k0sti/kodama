@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -169,6 +169,8 @@ pub enum ChatError {
     Incomplete,
     Cancelled,
     Budget(BudgetExceeded),
+    /// The provider takes no more requests for now, and may have said for how long.
+    Busy(Option<Duration>, String),
     Transport(String),
     Protocol(String),
 }
@@ -179,6 +181,13 @@ impl fmt::Display for ChatError {
             Self::Incomplete => f.write_str("Incomplete provider response"),
             Self::Cancelled => f.write_str("request cancelled"),
             Self::Budget(err) => write!(f, "{err}"),
+            Self::Busy(wait, msg) => {
+                f.write_str("the provider takes no more requests for now")?;
+                if let Some(wait) = wait {
+                    write!(f, ", but again in {} min", wait.as_secs().div_ceil(60))?;
+                }
+                write!(f, ": {msg}")
+            }
             Self::Transport(msg) => write!(f, "provider HTTP error: {msg}"),
             Self::Protocol(msg) => write!(f, "provider response error: {msg}"),
         }
@@ -348,6 +357,22 @@ struct StreamChunk {
     #[serde(default)]
     choices: Vec<StreamChoice>,
     usage: Option<ApiUsage>,
+    /// What went wrong after the answer had begun with "200 OK".
+    error: Option<StreamError>,
+}
+
+#[derive(Deserialize)]
+struct StreamError {
+    #[serde(default)]
+    code: serde_json::Value,
+    #[serde(default)]
+    message: String,
+}
+
+impl StreamError {
+    fn is_busy(&self) -> bool {
+        matches!(self.code.as_u64(), Some(429 | 503))
+    }
 }
 
 #[derive(Deserialize)]
@@ -412,8 +437,60 @@ impl From<ApiUsage> for Usage {
     }
 }
 
+/// How often a busy provider is asked again, and how long one wait may be. A limit for a minute ends in that
+/// time, and one for a day doesn't.
+const TRIES: u32 = 6;
+const LONGEST_WAIT: Duration = Duration::from_secs(75);
+
+/// When to ask again, from the headers of an answer that says no. None if it doesn't say.
+fn wait_of(header: impl Fn(&str) -> Option<String>, now: SystemTime) -> Option<Duration> {
+    if let Some(seconds) = header("retry-after").and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Some(Duration::from_secs(seconds));
+    }
+    // OpenRouter gives milliseconds since 1970.
+    let reset: u64 = header("x-ratelimit-reset")?.trim().parse().ok()?;
+    let now = now.duration_since(UNIX_EPOCH).ok()?;
+    // Others may mean seconds until then, or since 1970.
+    (reset > 1_000_000_000_000).then(|| Duration::from_millis(reset).saturating_sub(now))
+}
+
+/// Up to a second more, so that many who wait don't all ask at once.
+fn a_little() -> Duration {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    Duration::from_millis(u64::from(now.map_or(0, |t| t.subsec_micros()) % 1000))
+}
+
 impl TogetherClient {
+    /// Asks, and waits and asks again while the provider is busy.
     fn request(
+        &self,
+        limit: Option<u32>,
+        messages: &[ChatMessage],
+        cancelled: &AtomicBool,
+        on_event: &mut dyn FnMut(ChatEvent),
+    ) -> Result<ChatResponse, ChatError> {
+        let mut tries = 0;
+        loop {
+            let (wait, why) = match self.ask(limit, messages, cancelled, on_event) {
+                Err(ChatError::Busy(wait, why)) => (wait, why),
+                other => return other,
+            };
+            tries += 1;
+            if tries >= TRIES || wait.is_some_and(|wait| wait > LONGEST_WAIT) {
+                return Err(ChatError::Busy(wait, why));
+            }
+            let wait = wait.unwrap_or(Duration::from_secs(1 << tries)) + a_little();
+            let end = Instant::now() + wait;
+            while let Some(left) = end.checked_duration_since(Instant::now()) {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(ChatError::Cancelled);
+                }
+                std::thread::sleep(left.min(Duration::from_millis(100)));
+            }
+        }
+    }
+
+    fn ask(
         &self,
         limit: Option<u32>,
         messages: &[ChatMessage],
@@ -478,12 +555,24 @@ impl TogetherClient {
             .to_lowercase();
 
         if status >= 300 {
+            let header = |name: &str| {
+                let value = response.headers().get(name)?;
+                value.to_str().ok().map(str::to_owned)
+            };
+            // With a request that is too large it would say the same again.
+            let is_busy =
+                matches!(status, 429 | 503) && header("x-should-retry").as_deref() != Some("false");
+            let wait = wait_of(header, SystemTime::now());
             let err_body = response
                 .into_body()
                 .read_to_string()
                 .unwrap_or_else(|_| String::new());
             let snippet: String = err_body.chars().take(400).collect();
-            return Err(ChatError::Transport(format!("HTTP {status}: {snippet}")));
+            let why = format!("HTTP {status}: {snippet}");
+            return Err(match is_busy {
+                true => ChatError::Busy(wait, why),
+                false => ChatError::Transport(why),
+            });
         }
 
         let mut truncated = false;
@@ -522,6 +611,14 @@ impl TogetherClient {
                 }
                 let chunk: StreamChunk = serde_json::from_str(data)
                     .map_err(|e| ChatError::Protocol(format!("bad SSE JSON chunk: {e}")))?;
+                if let Some(error) = chunk.error {
+                    // Nothing has been told of an answer that had not begun, so it can be asked for again.
+                    if error.is_busy() && text.is_empty() && reasoning.is_empty() {
+                        return Err(ChatError::Busy(None, error.message));
+                    }
+                    self.estimate(messages, text.len() + reasoning.len());
+                    return Err(ChatError::Transport(error.message));
+                }
                 truncated |= chunk.truncated();
                 if let Some(u) = chunk.usage {
                     cache_reported = u.cached().is_some();
@@ -559,6 +656,12 @@ impl TogetherClient {
             }
             let chunk: StreamChunk = serde_json::from_str(&raw)
                 .map_err(|e| ChatError::Protocol(format!("bad JSON response: {e}")))?;
+            if let Some(error) = chunk.error {
+                return Err(match error.is_busy() {
+                    true => ChatError::Busy(None, error.message),
+                    false => ChatError::Transport(error.message),
+                });
+            }
             truncated = chunk.truncated();
             if let Some(u) = chunk.usage {
                 cache_reported = u.cached().is_some();
@@ -687,6 +790,26 @@ mod tests {
         let (_hold, tokens) = client(0.002, DEFAULT_MODEL).reserve(&messages).unwrap();
         assert!((1000..2000).contains(&tokens));
         assert!(client(0.0005, DEFAULT_MODEL).reserve(&messages).is_err());
+    }
+
+    #[test]
+    fn a_busy_provider_says_when_to_ask_again() {
+        let now = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let wait = |name: &'static str, value: &'static str| {
+            wait_of(|n| (n == name).then(|| value.to_owned()), now)
+        };
+        assert_eq!(wait("retry-after", "7"), Some(Duration::from_secs(7)));
+        assert_eq!(
+            wait("x-ratelimit-reset", "2000000030500"),
+            Some(Duration::from_millis(30_500))
+        );
+        // It is over already.
+        assert_eq!(
+            wait("x-ratelimit-reset", "1999999999000"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(wait("x-ratelimit-reset", "58s"), None);
+        assert_eq!(wait("else", "7"), None);
     }
 
     #[test]

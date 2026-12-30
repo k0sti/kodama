@@ -113,6 +113,19 @@ The CLI reads the API key from `$KODAMA_TOGETHER_KEY_FILE`,
 `~/.config/kodama/secrets/together-api-key`. The prototype CLI checks the
 running spend before each request and accounts for usage afterwards.
 
+Another provider with the same kind of API works with `--base-url`, `--key-file`
+and `--model`, such as OpenRouter:
+
+```sh
+kodama run --base-url https://openrouter.ai/api/v1 --key-file ~/.config/kodama/secrets/openrouter-api-key \
+  --model z-ai/glm-5.3:free --root ~/project "Find why the parser test fails and fix it"
+```
+
+Its models that end with `:free` count as costing nothing, but they allow few
+requests a minute and a day, and their providers may keep what they are sent.
+When a provider is busy, Kodama waits as long as it says, for up to 75 seconds,
+and asks again, six times at most. It doesn't wait for a limit that ends later.
+
 ### One task from the command line
 
 ```sh
