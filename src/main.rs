@@ -23,27 +23,14 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("render") => {
-            if let [root_flag, root, view_flag, view] = &args[1..]
-                && root_flag == "--root"
-                && view_flag == "--view"
-            {
-                match std::fs::read_to_string(view)
-                    .map_err(|e| e.to_string())
-                    .and_then(|s| kodama::context::View::parse(&s))
-                    .and_then(|v| v.render(std::path::Path::new(root)))
-                {
-                    Ok(text) => {
-                        print!("{text}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("{e}");
-                        ExitCode::FAILURE
-                    }
-                }
+            if wants_help(&args[1..]) {
+                print_usage();
+                ExitCode::SUCCESS
             } else {
-                eprintln!("usage: kodama render --root DIR --view FILE");
-                ExitCode::FAILURE
+                render_task(&args[1..]).unwrap_or_else(|err| {
+                    eprintln!("[kodama] error: {err}");
+                    ExitCode::FAILURE
+                })
             }
         }
         Some("acp" | "--acp") => {
@@ -85,7 +72,7 @@ fn print_usage() {
          \n\
          Usage:\n\
            kodama --version\n\
-           kodama render --root DIR --view FILE\n\
+           kodama render [--root DIR] --view FILE\n\
            kodama run [--root DIR] [--no-commands] [--mcp FILE] [--rounds N] [OPTIONS] TASK\n\
            kodama acp [--echo-only | --no-tools] [OPTIONS]\n\
          \n\
@@ -252,6 +239,28 @@ fn run_task(args: &[String]) -> Result<ExitCode, String> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Render a view file against a root folder. The two flags may come in either
+/// order, and --root defaults to the current folder.
+fn render_task(args: &[String]) -> Result<ExitCode, String> {
+    let mut root = PathBuf::from(".");
+    let mut view = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--root" => root = rest.next().ok_or("--root requires a value")?.into(),
+            "--view" => view = Some(rest.next().ok_or("--view requires a value")?),
+            flag => return Err(format!("unknown render flag: {flag}")),
+        }
+    }
+    let view = view.ok_or("render needs --view FILE")?;
+    let text = std::fs::read_to_string(view)
+        .map_err(|e| format!("{view}: {e}"))
+        .and_then(|s| kodama::context::View::parse(&s))
+        .and_then(|v| v.render(&root))?;
+    print!("{text}");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_acp(args: &[String]) -> Result<(), String> {
