@@ -251,13 +251,7 @@ impl Computer {
 /// `to` learns which laptop and agent act for `about`, as when people add each other.
 fn introduce(about: &Computer, to: &Computer) {
     let list = about.spaces.export_devices(&about.person.public_key());
-    let mut records: Vec<_> = list.values().collect();
-    // Each record follows an earlier one, but they come in no order.
-    while !records.is_empty() {
-        let before = records.len();
-        records.retain(|record| to.spaces.ingest_device(record).is_err());
-        assert!(records.len() < before, "a device record is missing");
-    }
+    to.spaces.ingest_devices(list.values()).unwrap();
 }
 
 /// Both get what the other has, until nothing more changes.
