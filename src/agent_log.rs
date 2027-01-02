@@ -129,6 +129,12 @@ impl AgentLog {
     /// A prompt accepted for `session` under ACP request `id`.
     pub fn user(&mut self, session: &str, id: &Value, prompt: &str) -> io::Result<()> {
         let key = id.to_string();
+        if self.turns.contains_key(&key) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("request {key} is already open"),
+            ));
+        }
         let turn = format!("{session}:{key}");
         self.event(&turn, "user", json!({"text":prompt}))?;
         self.turns.insert(
@@ -248,6 +254,21 @@ mod tests {
         assert!(
             valid_name("kodama-7") && !valid_name("-a") && !valid_name("a-") && !valid_name("")
         );
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn duplicate_open_id() {
+        let dir = agent_dir("dup-open");
+        fs::write(dir.join("agent.md"), "").unwrap();
+        let mut log = AgentLog::open(&dir, "zed").unwrap();
+        log.user("s1", &json!(7), "hi").unwrap();
+        let err = log.user("s1", &json!(7), "again").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        // The rejected call wrote no event and left the open turn intact.
+        assert!(log.is_open(&json!(7)));
+        let text = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 1);
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
