@@ -213,10 +213,22 @@ impl Streams {
         Err(io::Error::other("cannot allocate unique agent stream"))
     }
 
+    pub(crate) fn active_id(&self, id: &Value) -> bool {
+        self.logs
+            .values()
+            .any(|log| log.active.as_ref() == Some(id))
+    }
+
     /// Call before forwarding an accepted text prompt to the agent.
     pub fn start(&mut self, req: &Value) -> io::Result<()> {
         if req["method"] != "session/prompt" {
             return Ok(());
+        }
+        if self.active_id(&req["id"]) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "request ID in use",
+            ));
         }
         let p = &req["params"];
         let id = p["sessionId"]

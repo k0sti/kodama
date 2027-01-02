@@ -399,6 +399,15 @@ fn serve_sessions<R: BufRead, W: Write + Send + 'static>(
             }
         };
 
+        // A duplicate RPC ID cannot identify a second request. Reporting
+        // the error under that ID would also end the original log entry.
+        if let (Some(id), Some(history)) = (&req.id, &writer.history)
+            && history.lock().unwrap().active_id(id)
+        {
+            writer.send_error(Value::Null, -32600, "request ID in use");
+            continue;
+        }
+
         // Reap completed worker threads periodically.
         workers.retain(|h| !h.is_finished());
 

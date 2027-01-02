@@ -69,6 +69,14 @@ fn registered_agent_shares_zed_turns_in_its_event_stream() {
     let log = kodama::agent_log::AgentLog::open(&agent, "zed").unwrap();
     let mut logs = Streams::new(&root.join("threads"), "Kodama").with_agent(log);
     logs.start(&json!({"method":"session/prompt","id":3,"params":{"sessionId":"t1","prompt":[{"type":"text","text":"hello"}]}})).unwrap();
+    let err = logs
+        .start(&json!({"method":"session/prompt","id":3,"params":{"sessionId":"t2","prompt":[]}}))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(logs.path("t2").is_none());
+    logs.receive(&json!({"id":null,"error":{"code":-32600}}))
+        .unwrap();
+    assert!(logs.turn("t1").is_some());
     for (kind, text) in [
         ("agent_thought_chunk", "hidden"),
         ("agent_message_chunk", "hi there"),
