@@ -269,6 +269,7 @@ mod tests {
         assert!(log.is_open(&json!(7)));
         let text = fs::read_to_string(dir.join("events.jsonl")).unwrap();
         assert_eq!(text.lines().count(), 1);
+        assert_eq!(log.turns.get("7").unwrap().prompt, "hi");
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
