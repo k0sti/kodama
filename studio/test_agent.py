@@ -96,6 +96,8 @@ class Studio(unittest.TestCase):
             self.assertEqual(a.job(self.db, "2", "attack", a.LIMIT, False)[1], "Evil")
             self.assertEqual(a.job(self.db, "3", "new", a.LIMIT, True)[0], "done")
         inputs = [str(c.args[0]) for c in model.call_args_list]
+        for location in ("Kota repository", "app/ui/src/shell.mjs", "codex-kota"):
+            self.assertIn(location, inputs[1])
         self.assertNotIn("done", inputs[1])
         self.assertIn("Open: done", inputs[2])
         for token in ["old job", "attack", "Evil"]:
