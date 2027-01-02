@@ -14,7 +14,7 @@ systemd-analyze --user verify studio/kodama.service studio/kodama-watch.{service
 for unit in kodama.service kodama-watch.service kodama-watch.timer; do
     install -m 600 "studio/$unit" "$units/$unit"
 done
-for file in target/debug/kodama-studio studio/agent.py; do
+for file in target/debug/kodama-studio studio/timeline.py studio/agent.py; do
     install -m 700 "$file" "$dest/$(basename "$file").new"
     mv "$dest/$(basename "$file").new" "$dest/$(basename "$file")"
 done

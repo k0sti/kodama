@@ -17,6 +17,11 @@ import tempfile
 import time
 from pathlib import Path
 
+# The service starts with -I. Import only from the installed device directory.
+if sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import timeline
+
 HOME = Path.home()
 ROOT = HOME / ".local/share/space.kota.stream"
 PRIVATE = ROOT / "kodama"
@@ -339,6 +344,27 @@ def no_hits(command):
     return True
 
 
+def observe(path):
+    """Record Git evidence for shell commands without changing the index."""
+    try:
+
+        def git(*args):
+            return sp.check_output(
+                ["git", "--no-optional-locks", *args],
+                cwd=path,
+                stderr=sp.DEVNULL,
+                timeout=2,
+                text=True,
+                errors="replace",
+            ).strip()
+
+        head = git("rev-parse", "--short", "HEAD")
+        dirty = git("status", "--porcelain", "--untracked-files=normal")
+        return {"head": head, "paths": dirty[:1800]}
+    except (OSError, sp.SubprocessError):
+        return None
+
+
 def command_result(command, cwd):
     # Prevent accidental use of the owner's release and administration commands.
     # This is a trusted shell, not a sandbox.
@@ -577,11 +603,12 @@ def project_for(prompt, state):
     return "kodama"
 
 
-def work(db, uid, prompt, limit, trusted, cost, receipts):
+def work(db, uid, prompt, limit, trusted, cost, receipts, trace):
     if not trusted:
         # Never pass another agent's message or answer to an interpreter,
         # to personal state, or into the context of a later owner job.
-        data = model(
+        data = trace.request(
+            model,
             [{"role": "system", "content": CHAT}, {"role": "user", "content": prompt}],
             limit,
         )
@@ -592,7 +619,7 @@ def work(db, uid, prompt, limit, trusted, cost, receipts):
     state = db.execute("SELECT body FROM node WHERE name='state'").fetchone()
     started = time.monotonic()
     w = Workspace()
-    project = project_for(prompt, state)
+    project = trace.repo or project_for(prompt, state)
 
     def stop(reason, summary="", notes=""):
         status, answer, node = partial(db, uid, prompt, reason, w.name)
@@ -608,11 +635,13 @@ def work(db, uid, prompt, limit, trusted, cost, receipts):
 
     if project != "kodama":
         record(db, uid, "start", ["open_repo", {"name": project}])
+        trace.before("open_repo", {"name": project})
         try:
             description = action("open_repo", {"name": project}, w)
         except (ValueError, OSError, sp.SubprocessError) as err:
             problem = compact(str(err))
             record(db, uid, "finish", {"ok": False, "error": problem})
+            trace.after("open_repo", {"name": project}, {"ok": False, "error": problem})
             return (
                 "error",
                 "Cannot open " + project + ": " + problem,
@@ -624,6 +653,9 @@ def work(db, uid, prompt, limit, trusted, cost, receipts):
                 + project,
             )
         record(db, uid, "finish", {"ok": True, "data": {"text": description}})
+        trace.after(
+            "open_repo", {"name": project}, {"ok": True, "data": {"text": description}}
+        )
     tools = [{"name": k, "summary": v, "input": "map"} for k, v in TOOLS.items()]
     with sp.Popen(
         [
@@ -686,7 +718,7 @@ def work(db, uid, prompt, limit, trusted, cost, receipts):
                         f"\n[Host: step {rounds}/10, {12 - calls} tools left. If ready, edit now then test. If blocked, explain the missing piece.]"
                     )
                 record(db, uid, "model step", rounds)
-                data = model(messages, limit - (sum(cost) + 999) // 1000)
+                data = trace.request(model, messages, limit - (sum(cost) + 999) // 1000)
                 if data.get("budget"):
                     _, answer, node = stop("Job budget reached.")
                     return "budget", answer, node
@@ -701,6 +733,8 @@ def work(db, uid, prompt, limit, trusted, cost, receipts):
                 if sig in failed:
                     return stop("Stopped before repeating an unsuccessful call.")
                 record(db, uid, "start", [name, args])
+                trace.before(name, args)
+                before = observe(w.path) if name == "run" and permitted(name) else None
                 try:
                     output = action(name, args, w)
                     if name == "replace_text":
@@ -731,6 +765,16 @@ def work(db, uid, prompt, limit, trusted, cost, receipts):
                     )
                     reply = {"ok": False, "error": name + " failed: " + safe(detail)}
                 record(db, uid, "finish", reply)
+                if before:
+                    after = observe(w.path)
+                    if before != after:
+                        record(
+                            db,
+                            uid,
+                            "workspace",
+                            {"repo": w.name, "before": before, "after": after},
+                        )
+                trace.after(name, args, reply)
                 write(p, reply)
             elif msg["type"] == "done":
                 if msg["text"] in (
@@ -751,6 +795,28 @@ def work(db, uid, prompt, limit, trusted, cost, receipts):
 
 
 def job(db, uid, prompt, limit, trusted):
+    trace = timeline.Timeline(
+        db,
+        uid,
+        trusted,
+        {"model": MODEL, "temperature": 0.2, "max_tokens": 4096, "reasoning": False},
+    )
+    if trusted and re.match(r"^/(?:branch|rewind|switch)\b", prompt.strip()):
+        with db:
+            db.execute(
+                "INSERT INTO job VALUES(?,unixepoch(),'interrupted',0,NULL,NULL,NULL)",
+                (uid,),
+            )
+            try:
+                answer = trace.navigate(prompt)
+                status = "done"
+            except ValueError as err:
+                status, answer = "error", str(err)
+            db.execute(
+                "UPDATE job SET status=?,measured=0,answer=? WHERE id=?",
+                (status, answer, uid),
+            )
+        return status, answer, 0
     # A kill at any point retains the reservation. Duplicate IDs never replay.
     db.execute("BEGIN IMMEDIATE")
     if not 0 < limit <= min(LIMIT, remaining(db)):
@@ -769,7 +835,9 @@ def job(db, uid, prompt, limit, trusted):
             db.execute("UPDATE job SET status='blocked',charge=0 WHERE id=?", (uid,))
         return "error", "Studio ledger unavailable. No provider call.", 0
     try:
-        status, answer, node = work(db, uid, prompt, limit, trusted, cost, receipts)
+        status, answer, node = work(
+            db, uid, prompt, limit, trusted, cost, receipts, trace
+        )
         measured = (sum(cost) + 999) // 1000
         if not 0 <= measured <= limit:
             raise ValueError("usage")
@@ -802,6 +870,7 @@ def job(db, uid, prompt, limit, trusted):
             "UPDATE job SET status=?,charge=?,measured=?,answer=?,state=? WHERE id=?",
             (status, charged, measured, answer, node, uid),
         )
+        trace.complete(prompt, answer, node, status)
         if node:
             db.execute("INSERT OR REPLACE INTO node VALUES('state',?)", (node,))
     return status, answer, charged
@@ -827,7 +896,7 @@ def accepts(frame, cfg):
 
 def finish(relay, db, uid, status, answer, amount):
     if answer:
-        write(relay, {"type": "delta", "id": uid, "text": answer[:8000]})
+        write(relay, {"type": "delta", "id": uid, "text": timeline.mask(answer)[:8000]})
     write(
         relay,
         {
@@ -875,7 +944,7 @@ def serve():
         pending = b""
         try:
             while True:
-                ready = sel.select(1)
+                ready = sel.select(0.15 if worker else 1)
                 if ready:
                     buf = os.read(relay.stdout.fileno(), 65536)
                     if not buf:
@@ -892,6 +961,11 @@ def serve():
                             continue
                         uid = frame["id"]
                         deadline = time.monotonic() + 165
+                        cursor = db.execute(
+                            "SELECT coalesce(max(rowid),0) FROM audit"
+                        ).fetchone()[0]
+                        log = HOME / "kota/personal/kodama/agents/kodama/events.jsonl"
+                        display = log.is_file() and log.stat().st_size < 7 * 1024 * 1024
                         result = tempfile.TemporaryFile(mode="w+")  # noqa: SIM115 - spans event loop iterations
                         worker = sp.Popen(
                             [sys.executable, "-I", "-B", __file__, "turn"],
@@ -907,9 +981,16 @@ def serve():
                         result.close()
                         finish(relay, db, uid, "cancelled", "", None)
                         worker = None
-                if worker and (
+                finished = worker and (
                     worker.poll() is not None or time.monotonic() > deadline
-                ):
+                )
+                if worker and display:
+                    # Re-read after observing completion so the final checkpoint
+                    # always precedes the terminal frame.
+                    for row_id, update in timeline.updates(db, uid, cursor):
+                        cursor = row_id
+                        write(relay, {"type": "event", "id": uid, "update": update})
+                if finished:
                     stop_child(worker)
                     if worker.returncode:
                         finish(

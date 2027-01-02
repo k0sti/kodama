@@ -63,3 +63,23 @@ the current state of fewer than ten lines. A new worker sees only that state. A 
 10 model calls or 12 tool calls. The service reserves at most $0.015 per job,
 tracks the existing $1 lifetime limit alongside Kota's allowance and charges
 unknown outcomes conservatively. Never delete or reset the ledger to retry a job.
+
+## Context and saved points
+
+Studio adds `update.kodama.v=1` to existing Kota plan and tool events. Read
+`agent_stream` by cursor. Group updates by turn and step. Each piece carries a
+masked body, status, context visibility, session and estimated token count
+(one per four UTF-8 bytes). Model calls show activity and elapsed time.
+A missing local event projection or one at 7 MiB pauses additional display
+events to leave room for chat in Kota's 8 MiB projection. The local ledger
+retains checkpoints. Pre-upgrade turns have no saved points.
+
+Only owner messages and replies carry usable points. Send `/branch POINT`
+to continue from a point or `/rewind POINT` for an ancestor of the active
+session. Both preserve the original session. `/switch SESSION` reopens a
+saved session. Navigation itself makes no model call. The next input reuses
+the selected context and adds the new message. Nothing replays tool calls.
+Rights are rechecked every turn. Sessions share the same worktrees, external
+effects and spending limit. Rewind reports recorded writes, messages and
+commands, plus observed Git changes. Shell effects outside the checkout
+and changes to already dirty files may require manual verification.

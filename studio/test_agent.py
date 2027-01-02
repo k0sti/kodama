@@ -240,6 +240,118 @@ class Studio(unittest.TestCase):
             self.assertIn("src/widget.rs", history)
             self.assertIn("fix widget", history)
 
+    def test_owner_timeline_and_restore(self):
+        def answer(text):
+            return reply(text + "\nOpen: " + text + "\nRuled out: none\nNext: check")
+
+        script = "```echo\nprint run {command: 'echo hello'}\n```"
+        with (
+            patch.object(a, "action", return_value="exit 0 · echo hello\nhello"),
+            patch.object(
+                a,
+                "model",
+                side_effect=[
+                    reply(script),
+                    answer("first"),
+                    answer("second"),
+                    answer("third"),
+                    answer("fourth"),
+                    answer("last"),
+                ],
+            ) as model,
+        ):
+            a.job(self.db, "j1", "question one", a.LIMIT, True)
+            events = [e["kodama"] for _, e in a.timeline.updates(self.db, "j1", 0)]
+            self.assertTrue(
+                {"instructions", "tool_call", "thinking", "result", "state", "message"}
+                <= {e["kind"] for e in events}
+            )
+            point = next(e["point"] for e in events if e["name"] == "User")
+            first = next(e["point"] for e in events if e["name"] == "Assistant")
+            expected = model.call_args_list[0].args[0]
+            self.assertEqual(a.timeline.restore(self.db, point), expected)
+            a.job(self.db, "j2", "question two", a.LIMIT, True)
+            left = a.remaining(self.db)
+            self.assertEqual(
+                a.job(self.db, "j3", "/branch " + point, a.LIMIT, True)[2], 0
+            )
+            self.assertEqual(left, a.remaining(self.db))
+            a.job(self.db, "j4", "new direction", a.LIMIT, True)
+            self.assertEqual(model.call_args_list[-1].args[0][:-1], expected)
+            self.assertEqual(
+                a.job(self.db, "j5", "/switch main", a.LIMIT, True)[0], "done"
+            )
+            a.job(self.db, "j5b", "more", a.LIMIT, True)
+            self.assertIn("question two", str(model.call_args_list[-1].args[0]))
+            self.assertIn("second", str(model.call_args_list[-1].args[0]))
+            self.assertEqual(
+                a.job(self.db, "j6", "/rewind " + first, a.LIMIT, True)[0], "done"
+            )
+            a.job(self.db, "j7", "now", a.LIMIT, True)
+            self.assertIn("first", str(model.call_args_list[-1].args[0]))
+            self.assertNotIn("second", str(model.call_args_list[-1].args[0]))
+            self.assertEqual(a.timeline.restore(self.db, point), expected)
+
+    def test_timeline_masks_and_isolates(self):
+        secret = "a" * 64
+        with patch.object(a, "model", side_effect=[reply("hi"), reply("nothing")]):
+            a.job(self.db, "u1", "token=" + secret, a.LIMIT, True)
+            events = list(a.timeline.updates(self.db, "u1", 0))
+            self.assertTrue(events)
+            self.assertNotIn(secret, str(events))
+            self.assertIn("[private]", str(events))
+            count = self.db.execute("SELECT COUNT(*) FROM checkpoint").fetchone()[0]
+            a.job(self.db, "u2", "/switch main", a.LIMIT, False)
+            self.assertEqual(
+                count, self.db.execute("SELECT COUNT(*) FROM checkpoint").fetchone()[0]
+            )
+            self.assertNotIn("point", str(list(a.timeline.updates(self.db, "u2", 0))))
+
+    def test_rewind_lists_git_effects_without_undo(self):
+        def git(*args):
+            a.sp.run(["git", *args], cwd=a.WORK, capture_output=True, check=True)
+
+        git("init", "-q", "-b", "kodama-jobs")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.com")
+        git("commit", "--allow-empty", "-qm", "start")
+        script = "```echo\nprint run {command: 'echo hello > proof && git add proof && git commit -qm saved'}\n```"
+        with patch.object(
+            a, "model", side_effect=[reply("ready"), reply(script), reply("edited")]
+        ):
+            a.job(self.db, "1", "hello", a.LIMIT, True)
+            point = self.db.execute(
+                "SELECT head FROM conversation WHERE name='main'"
+            ).fetchone()[0]
+            a.job(self.db, "2", "save a proof", a.LIMIT, True)
+            status, answer, cost = a.job(
+                self.db, "3", "/rewind " + point, a.LIMIT, True
+            )
+            self.assertEqual((status, cost), ("done", 0))
+            self.assertIn("git commit", answer)
+            self.assertIn(a.observe(a.WORK)["head"], answer)
+            self.assertEqual((a.WORK / "proof").read_text(), "hello\n")
+
+    def test_interrupted_effects_and_delta(self):
+        with patch.object(a, "model", return_value=reply("OK")):
+            a.job(self.db, "start", "save here", a.LIMIT, True)
+        point = self.db.execute(
+            "SELECT head FROM conversation WHERE name='main'"
+        ).fetchone()[0]
+        trace = a.timeline.Timeline(self.db, "unfinished", True, {})
+        with self.db:
+            trace.point("user", None)
+        a.record(
+            self.db, "unfinished", "start", ["run", {"command": "git commit -m sample"}]
+        )
+        effects = trace.effects(trace.head, point)
+        self.assertIn("git commit", effects[0])
+        self.assertIn("unknown", effects[0])
+        with patch.object(a, "write") as send:
+            a.finish(None, self.db, "x", "done", "DB_PASSWORD=short\nAPI_TOKEN=more", 0)
+        self.assertNotIn("short", str(send.call_args_list))
+        self.assertNotIn("more", str(send.call_args_list))
+
     def test_watch_one_restart_one_alert(self):
         with (
             patch.object(a, "config", return_value=self.cfg),
