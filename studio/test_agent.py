@@ -180,6 +180,35 @@ class Studio(unittest.TestCase):
             self.assertIn("space:first", rows)
             self.assertIn("space:second", rows)
 
+    def test_pinned_examples_parse_and_call_the_intended_tools(self):
+        import json
+
+        lines = [line.split("  — ")[0] for line in a.echo_reference().splitlines()]
+        script = "```echo\n" + "\n".join(lines) + "\n```"
+        frames = [
+            {
+                "systemPrompt": "test",
+                "model": "test",
+                "history": "",
+                "text": "test",
+                "tools": [
+                    {"name": n, "summary": v, "input": "map"}
+                    for n, v in a.COMMANDS.items()
+                ],
+            },
+            {"ok": True, "data": reply(script)},
+        ]
+        frames.extend({"ok": True, "data": {"text": "ok"}} for _ in lines)
+        frames.append({"ok": True, "data": reply("end")})
+        output = a.sp.check_output(
+            [a.ENGINE, "mounted"],
+            input="".join(json.dumps(f) + "\n" for f in frames),
+            text=True,
+        )
+        calls = [json.loads(line) for line in output.splitlines()][1:-2]
+        self.assertEqual([item["name"] for item in calls], list(a.COMMANDS))
+        self.assertTrue(all(isinstance(item["input"], dict) for item in calls))
+
     def test_exact_session_and_provenance(self):
         self.assertTrue(a.accepts(self.frame, self.cfg))
         for key, value in (
