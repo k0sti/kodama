@@ -125,6 +125,121 @@ class Studio(unittest.TestCase):
         self.assertEqual(a.remaining(self.db), a.CAP - a.LIMIT)
         self.assertEqual(a.job(self.db, "2", "test", a.LIMIT + 1, False)[0], "budget")
 
+    def test_search_and_failure_receipts(self):
+        with patch.object(a, "branch", return_value=True):
+            for cmd in (
+                "grep -rln KeyCode . | head -30",
+                "rg KeyCode .",
+                "git grep KeyCode",
+            ):
+                if cmd.startswith("git"):
+                    a.sp.run(["git", "init", "-q"], cwd=a.WORK, check=True)
+                output = a.action("run", {"command": cmd}, a.Workspace())
+                self.assertIn("nothing found", output)
+                self.assertIn(cmd, output)
+                self.assertIn("exit 1", output)
+            for cmd in (
+                "false",
+                "grep x missing",
+                "grep x /dev/null || false",
+                "echo broken >&2; exit 1",
+            ):
+                with self.assertRaisesRegex(ValueError, "exit"):
+                    a.action("run", {"command": cmd}, a.Workspace())
+
+    def test_receipt_and_approvals(self):
+        with patch.object(a, "branch", return_value=True):
+            for cmd in (
+                "gh release create v1",
+                "git push origin HEAD:main",
+                "just deploy",
+                "echo x > Config/server.toml",
+            ):
+                with self.assertRaisesRegex(ValueError, "approval"):
+                    a.action("run", {"command": cmd}, a.Workspace())
+            with self.assertRaisesRegex(ValueError, "approval"):
+                a.action(
+                    "replace_text",
+                    {"path": "server.toml", "old": "a", "new": "b"},
+                    a.Workspace(),
+                )
+            command = "echo start\n" + " " * 190 + "echo end"
+            details = a.action("run", {"command": command}, a.Workspace())
+            self.assertIn("exit 0", a.describe("run", {}, details))
+            self.assertIn("end", details)
+
+    def test_own_branch_and_file_boundary(self):
+        repo = a.HOME / "work/kota"
+        repo.mkdir(parents=True)
+        a.sp.run(["git", "init", "-qb", "main"], cwd=repo, check=True)
+        (repo / "one").write_text("before")
+        a.sp.run(["git", "add", "one"], cwd=repo, check=True)
+        a.sp.run(
+            [
+                "git",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "seed",
+            ],
+            cwd=repo,
+            check=True,
+        )
+        w = a.Workspace()
+        w.select("kota")
+        self.assertIn("before", a.action("read_file", {"path": "one"}, w))
+        a.action("replace_text", {"path": "one", "old": "before", "new": "after"}, w)
+        self.assertEqual((repo / "one").read_text(), "before")
+        self.assertEqual((w.path / "one").read_text(), "after")
+        self.assertIn("nothing found", a.action("search", {"pattern": "absent"}, w))
+        (w.path / "escape").symlink_to(repo / "one")
+        with self.assertRaises(ValueError):
+            a.action(
+                "replace_text", {"path": "escape", "old": "before", "new": "bad"}, w
+            )
+        with self.assertRaises(ValueError):
+            w.select("../kota")
+        self.assertIn("after", a.action("read_file", {"path": "one"}, w))
+        self.assertIn(
+            "nothing found", a.action("run", {"command": "git grep deploy"}, w)
+        )
+        text = "```echo\nprint read_file {path: 'one'}\n```"
+        with patch.object(
+            a,
+            "model",
+            side_effect=[reply(text)] * 9
+            + [reply("Out of steps."), reply("continued")],
+        ) as model:
+            status, answer, _ = a.job(self.db, "1", "fix Kota widget", a.LIMIT, True)
+            self.assertEqual(status, "error")
+            self.assertIn("Next:", answer)
+            self.assertEqual(a.job(self.db, "2", "go on", a.LIMIT, True)[0], "done")
+            history = str(model.call_args_list[-1].args[0])
+            self.assertIn("fix Kota widget", history)
+            self.assertIn("after", history)
+            self.assertIn("Repository: kota", history)
+            self.assertIn("Current checkout: kota", history)
+
+    def test_limit_has_evidence_and_resumes(self):
+        text = "```echo\nprint run {command: 'echo src/widget.rs'}\n```"
+        with (
+            patch.object(a, "branch", return_value=True),
+            patch.object(
+                a, "model", side_effect=[reply(text)] * 10 + [reply("continued")]
+            ) as model,
+        ):
+            status, answer, _ = a.job(self.db, "1", "fix widget", a.LIMIT, True)
+            self.assertEqual(status, "error")
+            self.assertIn("src/widget.rs", answer)
+            self.assertIn("Next:", answer)
+            self.assertEqual(a.job(self.db, "2", "go on", a.LIMIT, True)[0], "done")
+            history = str(model.call_args_list[-1].args[0])
+            self.assertIn("src/widget.rs", history)
+            self.assertIn("fix widget", history)
+
     def test_watch_one_restart_one_alert(self):
         with (
             patch.object(a, "config", return_value=self.cfg),

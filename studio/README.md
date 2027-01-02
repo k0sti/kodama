@@ -12,12 +12,29 @@ For the first binding, use the authorized chat's full-ID message. Kota also allo
 its owner. After binding, use `agent:kodama` or `agent:<full ID>` with
 `send_message` and `wait=true`.
 
-**Trust boundary.** Commands have the user's access. They start on the
-`kodama-jobs` branch in `~/kota/repositories/kodama-jobs`. The branch is checked
-before dispatch, and shell commands can leave it. Local Kota operations use the
-enrolled device. A command could alter private logs or policy. Never use this for
-untrusted work. The optional permissions file beside the registered agent can block
-groups. Ask rules and unsupported restrictions fail closed.
+## Owner jobs
+
+Kota agent chat requests start in the Kota source. `list_repos` discovers Git
+repositories in `~/work` and `~/kota/repositories`. `open_repo` creates a
+`kodama-jobs` worktree from the local HEAD on first use and reuses it, preserving
+uncommitted edits. Check its base before starting unrelated work. The original
+Kodama checkout stays at `~/kota/repositories/kodama-jobs`. Other checkouts live
+in the device's private `worktrees/` folder. Search tracked files with `search`
+and read line ranges with `read_file`. Both use paths relative to the selected
+checkout. The owner can ask for a handoff to a named agent.
+
+**Trust boundary.** Shell commands have the user's access. Direct file edits
+check the branch and resolved path. The host checks for common release, server
+settings and main push commands. These checks cannot confine an arbitrary
+shell command or script. Never use this for untrusted jobs. Local Kota operations
+use the enrolled device. Ask rules and unsupported restrictions in the agent's
+optional permissions file fail closed.
+
+The owner sees compact command receipts. The model gets the command, exit code
+and bounded output. Empty search misses are distinguished from errors.
+At the step limit the broker keeps the goal, recent evidence, edits and next
+step, including when a summary call is unaffordable. “Go on” reopens the saved
+checkout. Agent messages cannot use this state.
 
 ## Install on an already provisioned Studio
 
@@ -42,7 +59,7 @@ probe every three minutes. It reports a persistent failure once per outage.
 To stop, use `systemctl --user disable --now kodama-watch.timer kodama.service`.
 
 The database records action inputs, outcomes, per-job charges in microUSD and
-the current three-line state. A new worker sees only that state. A job stops after
+the current state of fewer than ten lines. A new worker sees only that state. A job stops after
 10 model calls or 12 tool calls. The service reserves at most $0.015 per job,
 tracks the existing $1 lifetime limit alongside Kota's allowance and charges
 unknown outcomes conservatively. Never delete or reset the ledger to retry a job.
