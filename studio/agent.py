@@ -729,12 +729,17 @@ def watch():
             )
             alarm.touch()
     finally:
+        if db is not None:
+            try:
+                content = report(db, up)
+            finally:
+                db.close()
+        else:
+            content = "# Kodama · down\n\nSpending and last answer unavailable. Check the ledger."
         kota(
             "create_note",
             path="@kosti/kodama/Status/Kodama.md",
-            content=report(db, up)
-            if db is not None
-            else "# Kodama · down\n\nSpending and last answer unavailable. Check the ledger.",
+            content=content,
             overwrite=True,
         )
 
