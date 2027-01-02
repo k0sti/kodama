@@ -136,6 +136,16 @@ fn model() -> Result<()> {
 
 fn main() -> std::process::ExitCode {
     match env::args().nth(1).as_deref() {
+        Some("view") => {
+            let Ok(req) =
+                serde_json::from_reader::<_, kodama::context::mounted::Request>(io::stdin())
+            else {
+                return std::process::ExitCode::FAILURE;
+            };
+            println!("{}", req.render().unwrap_or_else(|e| json!({"error":e})));
+            std::process::ExitCode::SUCCESS
+        }
+        Some("mounted") => kodama::nexus::run_mounted(),
         Some("nexus") => kodama::nexus::run(),
         Some("model") if model().is_ok() => std::process::ExitCode::SUCCESS,
         Some("relay") => {

@@ -57,6 +57,129 @@ class Studio(unittest.TestCase):
             "budgetMicroUsd": a.LIMIT,
         }
 
+    def test_engine_tree(self):
+        path = "kota/kodama/Design/Agent loop.md"
+        file = a.HOME / "kota/personal/kodama/Design/Agent loop.md"
+        file.parent.mkdir(parents=True)
+        file.write_text("# Loop\nOne special line.\nOther line\n")
+        scripts = [
+            f"open '{path}'",
+            f"search {{path: '{path}', filter: 'special'}}",
+            f"pin '{path}'",
+            f"close '{path}'",
+            "print kota.list_agents {}",
+        ]
+        steps = [
+            reply(body) for s in scripts for body in ("```echo\n" + s + "\n```", "ok")
+        ]
+        with (
+            patch.object(a, "kota", return_value={"data": {"agents": []}}),
+            patch.object(a, "model", side_effect=steps) as model,
+        ):
+            for i in range(len(scripts)):
+                self.assertEqual(
+                    a.job(self.db, str(i), "test", a.LIMIT, True)[0], "done"
+                )
+        inputs = [
+            "\n".join(m["content"] for m in call.args[0])
+            for call in model.call_args_list
+        ]
+        self.assertIn("[pinned] tools/echo", inputs[0])
+        self.assertIn("kota.list_agents", inputs[0])
+        self.assertIn("[open] " + path, inputs[1])
+        self.assertIn("One special line.", inputs[2])
+        self.assertNotIn("Other line", inputs[4])
+        self.assertIn("[pinned] " + path, inputs[6])
+        self.assertNotIn("One special line.", inputs[8])
+        updates = [u["kodama"] for _, u in a.timeline.updates(self.db, "3", 0)]
+        self.assertIn("closed", [u["tree"]["state"] for u in updates if "tree" in u])
+        self.assertNotIn(
+            "failed",
+            [u["kodama"]["status"] for _, u in a.timeline.updates(self.db, "4", 0)],
+        )
+
+    def test_branch_restores_selected_file_and_respects_revocation(self):
+        path = "repos/kodama/report.md"
+        file = a.WORK / "report.md"
+        file.write_text("original data")
+        script = "```echo\nopen 'repos/kodama/report.md'\n```"
+        with patch.object(
+            a,
+            "model",
+            side_effect=[
+                reply(script),
+                reply("selected"),
+                reply("branch"),
+                reply("next"),
+                reply("blocked"),
+            ],
+        ) as model:
+            self.assertEqual(a.job(self.db, "a", "read", a.LIMIT, True)[0], "done")
+            events = [u["kodama"] for _, u in a.timeline.updates(self.db, "a", 0)]
+            point = next(e["point"] for e in events if e["name"] == "Assistant")
+            file.write_text("updated data")
+            a.job(self.db, "b", "/branch " + point, a.LIMIT, True)
+            a.job(self.db, "c", "reply", a.LIMIT, True)
+            self.assertIn("original data", str(model.call_args_list[-1].args[0]))
+            self.assertNotIn("updated data", str(model.call_args_list[-1].args[0]))
+            a.job(self.db, "d", "reply", a.LIMIT, True)
+            self.assertIn("updated data", str(model.call_args_list[-1].args[0]))
+            a.job(self.db, "back", "/branch " + point, a.LIMIT, True)
+            with patch.object(a, "permitted", return_value=False):
+                a.job(self.db, "e", "reply", a.LIMIT, True)
+            self.assertNotIn("updated data", str(model.call_args_list[-1].args[0]))
+            self.assertNotIn("original data", str(model.call_args_list[-1].args[0]))
+            rows = [
+                u["kodama"]["tree"]
+                for _, u in a.timeline.updates(self.db, "e", 0)
+                if "tree" in u["kodama"]
+            ]
+            self.assertEqual(
+                next(r["state"] for r in rows if r["path"] == path), "dropped"
+            )
+
+    def test_injection_survives_error_and_large_pins_fit(self):
+        for name in ("a", "b", "c"):
+            (a.WORK / name).write_text("sample " + name + "\n" + "word " * 3000)
+        (a.WORK / ".env").write_text("must not reach model")
+        (a.WORK / "link").symlink_to(".env")
+        script = "```echo\npin 'repos/kodama/a'\npin 'repos/kodama/b'\nopen 'repos/kodama/c'\nopen 'repos/kodama/link'\n```"
+        with patch.object(
+            a, "model", side_effect=[reply(script), reply("selected"), reply("ok")]
+        ) as model:
+            self.assertEqual(a.job(self.db, "1", "test", a.LIMIT, True)[0], "done")
+            feedback = model.call_args_list[-1].args[0][-1]["content"]
+            self.assertIn("Excluded target", feedback)
+            self.assertIn("sample c", feedback)
+            self.assertNotIn("must not reach model", feedback)
+            a.job(self.db, "2", "close", a.LIMIT, True)
+            size = sum(
+                len(m["content"].encode()) for m in model.call_args_list[-1].args[0]
+            )
+            self.assertLess(size, 40000)
+
+    def test_selection_paths_survive_masking(self):
+        path = "repos/kota/app/ui/src/components/documentEditor.mjs"
+        self.assertEqual(a.timeline.mask(path), path)
+        trace = a.timeline.Timeline(self.db, "test", True, {})
+        rows = [
+            {"path": "kota/" + ch * 64, "state": "open", "kind": "file", "body": "ok"}
+            for ch in ["a", "b"]
+        ]
+        trace.tree({"saved": {}, "rows": rows})
+        self.assertEqual(len(trace.rows), 2)
+        self.assertNotIn("a" * 64, str(trace.rows))
+
+    def test_agent_directory_space_shapes(self):
+        agents = [
+            {"name": "agent", "agent_id": "id", "space": s}
+            for s in ("first", {"id": "second"}, None)
+        ]
+        with patch.object(a, "kota", return_value={"data": {"agents": agents}}):
+            rows = a.action("list_agents", {}, a.Workspace())
+            self.assertIn("space:first", rows)
+            self.assertIn("space:second", rows)
+
     def test_exact_session_and_provenance(self):
         self.assertTrue(a.accepts(self.frame, self.cfg))
         for key, value in (
@@ -109,7 +232,7 @@ class Studio(unittest.TestCase):
         self.assertEqual((a.ROOT / "live-budget/budget-v1").read_text(), "3170\n")
 
     def test_failed_call_never_replayed(self):
-        text = "\x60\x60\x60echo\nprint run {command: 'false'}\n\x60\x60\x60"
+        text = "```echo\nprint run {command: 'false'}\n```"
         with (
             patch.object(a, "model", return_value=reply(text)),
             patch.object(a, "action", side_effect=ValueError("broken")) as run,
@@ -192,11 +315,11 @@ class Studio(unittest.TestCase):
         )
         w = a.Workspace()
         w.select("kota")
-        self.assertIn("before", a.action("read_file", {"path": "one"}, w))
+        self.assertIn("before", w.file("one").read_text())
         a.action("replace_text", {"path": "one", "old": "before", "new": "after"}, w)
         self.assertEqual((repo / "one").read_text(), "before")
         self.assertEqual((w.path / "one").read_text(), "after")
-        self.assertIn("nothing found", a.action("search", {"pattern": "absent"}, w))
+        self.assertIn("nothing found", a.action("grep", {"pattern": "absent"}, w))
         (w.path / "escape").symlink_to(repo / "one")
         with self.assertRaises(ValueError):
             a.action(
@@ -204,11 +327,11 @@ class Studio(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             w.select("../kota")
-        self.assertIn("after", a.action("read_file", {"path": "one"}, w))
+        self.assertIn("after", w.file("one").read_text())
         self.assertIn(
             "nothing found", a.action("run", {"command": "git grep deploy"}, w)
         )
-        text = "```echo\nprint read_file {path: 'one'}\n```"
+        text = "```echo\nopen 'repos/kota/one'\n```"
         with patch.object(
             a,
             "model",

@@ -19,9 +19,31 @@ repositories in `~/work` and `~/kota/repositories`. `open_repo` creates a
 `kodama-jobs` worktree from the local HEAD on first use and reuses it, preserving
 uncommitted edits. Check its base before starting unrelated work. The original
 Kodama checkout stays at `~/kota/repositories/kodama-jobs`. Other checkouts live
-in the device's private `worktrees/` folder. Search tracked files with `search`
-and read line ranges with `read_file`. Both use paths relative to the selected
-checkout. The owner can ask for a handoff to a named agent.
+in the device's private `worktrees/` folder. Use `grep`, `edit` and `run` relative
+to the selected checkout. The owner can ask for a handoff to a named agent.
+
+The owner worker runs Kodama's mounted Nexus loop. The Rust engine renders
+`context::View` through the same file selections and fading code as local
+workspaces. Studio supplies authorized roots and stores selection versions
+at message checkpoints. The role, short guide, command registry and previous
+job state are pinned. The model sees folded root summaries at startup.
+Opening a path injects its content even without a print. Within a job changes
+append to the prompt. The next job rebuilds from the saved selection.
+A branch first receives the saved input verbatim, then resumes normal rebuilds.
+
+```echo
+open 'kota/kodama/Design/Agent loop.md#Fading'
+search {path: 'repos/kota/app/ui/src/shell.mjs', filter: 'chatView'}
+close 'kota/kodama/Design/Agent loop.md#Fading'
+print kota.list_agents {}
+```
+
+`kota/` mounts local personal spaces. Use `kota.*` for other accessible spaces.
+The view retains ten extra nodes including two extra pins. The oldest unpinned selection drops when a new one needs room. Long selections
+are clipped at 14 kB, or 5.2 kB for extra pins. Use a heading or line range for larger documents.
+Each turn publishes a tree snapshot followed by individual changes under
+`update.kodama.tree`. The first node sets `start`. Group by step and replace
+by path. Each event has a unique ID and masked content for later retrieval.
 
 **Trust boundary.** Shell commands have the user's access. Direct file edits
 check the branch and resolved path. The host checks for common release, server
@@ -59,7 +81,7 @@ probe every three minutes. It reports a persistent failure once per outage.
 To stop, use `systemctl --user disable --now kodama-watch.timer kodama.service`.
 
 The database records action inputs, outcomes, per-job charges in microUSD and
-the current state of fewer than ten lines. A new worker sees only that state. A job stops after
+the current state of fewer than ten lines. The next worker sees that state and the selected view. A job stops after
 10 model calls or 12 tool calls. The service reserves at most $0.015 per job,
 tracks the existing $1 lifetime limit alongside Kota's allowance and charges
 unknown outcomes conservatively. Never delete or reset the ledger to retry a job.

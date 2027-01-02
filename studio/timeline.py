@@ -1,5 +1,6 @@
 """Versioned owner context and bounded, masked Kota stream updates."""
 
+import hashlib
 import json
 import re
 import secrets
@@ -13,6 +14,8 @@ def prepare(db):
         CREATE TABLE IF NOT EXISTS checkpoint(
           id TEXT PRIMARY KEY, parent TEXT, job TEXT NOT NULL, side TEXT,
           messages TEXT NOT NULL, state INTEGER, settings INTEGER NOT NULL, repo TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS selection(
+          point TEXT PRIMARY KEY, view INTEGER, nodes TEXT);
         CREATE TABLE IF NOT EXISTS conversation(
           name TEXT PRIMARY KEY, head TEXT, replay INTEGER NOT NULL);
         INSERT OR IGNORE INTO conversation VALUES('main',NULL,0);
@@ -54,6 +57,20 @@ def mask(text, provider=False):
     def scrub(match):
         if provider and re.fullmatch(r"(?:agent|kodama)-[a-f0-9]{64}", match[0]):
             return match[0]
+        # A long run of base64 characters can also be a source path.
+        # Only preserve ordinary paths under known mounts or source folders.
+        value = match[0]
+        if re.fullmatch(
+            r"/?(?:repos|kota|app|src|tools|me|studio|tests|home)/[a-zA-Z0-9_/-]+",
+            value,
+        ):
+            parts = value.split("/")
+            if all(
+                len(p) < 32
+                and not re.match(r"(?i)(sk-|nsec1|npub1|ghp_|github_pat_)", p)
+                for p in parts
+            ):
+                return value
         return "[private]"
 
     return re.sub(
@@ -77,16 +94,74 @@ class Timeline:
         self.tool_no = 0
         self.sent = 0
         self.tag = secrets.token_hex(8)
+        self.tree_no = 0
+        self.view = {}
+        self.rows = {}
         if owner:
             self.session, self.head, replay = (
                 db.execute("""SELECT conversation.name,head,replay FROM conversation
                   JOIN selected ON conversation.name=selected.session""").fetchone()
             )
+            selected = db.execute(
+                "SELECT view,nodes FROM selection WHERE point=?", (self.head,)
+            ).fetchone()
+            if selected:
+                self.view = fetch(db, selected[0])
+                for ref in json.loads(selected[1]):
+                    row = fetch(db, ref)
+                    self.rows[row["path"]] = row
             if replay and self.head:
                 self.prefix = restore(db, self.head)
                 self.repo = db.execute(
                     "SELECT repo FROM checkpoint WHERE id=?", (self.head,)
                 ).fetchone()[0]
+
+    def publish_tree(self):
+        for row in self.rows.values():
+            self.tree_event(row, False)
+
+    def tree_event(self, row, changed):
+        state = row["state"]
+        path = row["path"]
+        body = row["body"]
+        tree = {k: v for k, v in row.items() if k != "body"}
+        tree.update(changed=changed, start=self.tree_no == 0)
+        if path.startswith("kota/kodama/") and row["kind"] == "file":
+            tree["kotaPath"] = "s/4ea0dcb5824310db/" + path[12:].split("#")[0]
+        self.tree_no += 1
+        context = {"pinned": "full", "open": "full", "closed": "dropped"}.get(
+            state, state
+        )
+        self.emit(
+            f"tree{self.tree_no}",
+            "node",
+            path,
+            body,
+            context=context,
+            step=self.tag + ".tree",
+            tree=tree,
+        )
+
+    def tree(self, result):
+        self.view = result["saved"]
+        with self.db:
+            for raw in result["rows"]:
+                row = {k: mask(v) if isinstance(v, str) else v for k, v in raw.items()}
+                path = row["path"]
+                if path != raw["path"]:
+                    path = (
+                        "hidden/"
+                        + hashlib.sha256(raw["path"].encode()).hexdigest()[:16]
+                    )
+                    row["path"] = path
+                previous = self.rows.get(path)
+                if previous and row["state"] in ("closed", "dropped"):
+                    row["kind"] = previous["kind"]
+                self.tree_event(row, previous != row)
+                if row["state"] in ("closed", "dropped"):
+                    self.rows.pop(path, None)
+                else:
+                    self.rows[path] = row
 
     def emit(self, key, kind, name, body, status="done", context="full", **fields):
         # The managed relay admits at most 512 KiB per turn, including terminal.
@@ -160,6 +235,14 @@ class Timeline:
             "UPDATE conversation SET head=?,replay=0 WHERE name=?",
             (point, self.session),
         )
+        self.db.execute(
+            "INSERT INTO selection VALUES(?,?,?)",
+            (
+                point,
+                intern(self.db, self.view),
+                json.dumps([intern(self.db, r) for r in self.rows.values()]),
+            ),
+        )
         self.head = point
         return {"point": point}
 
@@ -186,7 +269,9 @@ class Timeline:
                     else None
                 )
                 for i, item in enumerate(self.latest[:-1]):
-                    if self.prefix and i >= 2:
+                    if (self.owner and self.tree_no and i >= 1) or (
+                        self.prefix and i >= 2
+                    ):
                         continue
                     kind = "instructions" if item["role"] == "system" else "state"
                     self.emit(f"in{i}", kind, kind.title(), item["content"])
@@ -264,7 +349,7 @@ class Timeline:
             self.repo = args["name"]
         status = "done" if reply["ok"] else "failed"
         text = reply["data"]["text"] if reply["ok"] else reply["error"]
-        kind = {"read_file": "file", "read_note": "node"}.get(name, "result")
+        kind = "node" if name == "read_note" else "result"
         with self.db:
             self.emit(f"t{self.tool_no}", "tool_call", name, self.call, status)
             self.emit(

@@ -1,4 +1,5 @@
 //! A view is ordered selection state, independent of the model transcript.
+pub mod mounted;
 use crate::echo::resolve_existing_in_root;
 use serde::{Deserialize, Serialize};
 use std::{

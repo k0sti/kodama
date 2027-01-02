@@ -132,6 +132,17 @@ impl Context {
                 .find(|n| !n.pinned)
                 .map_or(0, |n| n.text.len())
     }
+    pub(crate) fn rebuild_saved(
+        &mut self,
+        ages: &mut std::collections::BTreeMap<String, u8>,
+    ) -> Result<&str, String> {
+        for node in &mut self.nodes {
+            node.age = ages.get(&node.path).copied().unwrap_or_default();
+        }
+        self.rebuild(self.target, 64 * 1024)?;
+        *ages = self.nodes.iter().map(|n| (n.path.clone(), n.age)).collect();
+        Ok(&self.prefix)
+    }
     pub(crate) fn rebuild(&mut self, target: usize, hard: usize) -> Result<&str, String> {
         let required = self.protected();
         if required > hard {
