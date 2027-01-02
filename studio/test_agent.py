@@ -27,7 +27,15 @@ class Studio(unittest.TestCase):
         )
         env.start()
         self.addCleanup(env.stop)
-        (home / "jobs.db").touch()
+        db = sqlite3.connect(home / "jobs.db")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS job(
+              id TEXT PRIMARY KEY, at INTEGER, status TEXT, charge INTEGER,
+              measured INTEGER, answer TEXT, state TEXT);
+            CREATE TABLE IF NOT EXISTS audit(at INTEGER, job TEXT, event TEXT, detail TEXT);
+            CREATE TABLE IF NOT EXISTS node(name TEXT PRIMARY KEY, body TEXT);
+        """)
+        db.close()
         self.db = a.connect()
         self.addCleanup(self.db.close)
         (home / "live-budget").mkdir()
@@ -133,6 +141,33 @@ class Studio(unittest.TestCase):
                 ["send_message", "create_note", "create_note"],
             )
             self.assertEqual(op.call_args_list[0].kwargs["to"], ["agent:chat-id"])
+
+    def test_empty_ledger_denied(self):
+        self.db.close()
+        (a.PRIVATE / "jobs.db").write_bytes(b"")
+        with self.assertRaises(sqlite3.Error):
+            a.connect()
+
+    def test_alert_retry_does_not_restart_twice(self):
+        with (
+            patch.object(a, "config", return_value=self.cfg),
+            patch.object(a, "healthy", return_value=False),
+            patch.object(a.time, "sleep"),
+            patch.object(a.sp, "run", side_effect=OSError) as run,
+            patch.object(a, "kota", side_effect=[ValueError(), {}, {}, {}]) as op,
+        ):
+            with self.assertRaises(ValueError):
+                a.watch()
+            a.watch()
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(
+                [x.args[0] for x in op.call_args_list],
+                ["send_message", "create_note"] * 2,
+            )
+            self.assertEqual(
+                op.call_args_list[0].kwargs["request_id"],
+                op.call_args_list[2].kwargs["request_id"],
+            )
 
 
 if __name__ == "__main__":

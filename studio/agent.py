@@ -66,13 +66,18 @@ def connect():
     db = sqlite3.connect(
         (PRIVATE / "jobs.db").as_uri() + "?mode=rw", uri=True, timeout=5
     )
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS job(
-          id TEXT PRIMARY KEY, at INTEGER, status TEXT, charge INTEGER,
-          measured INTEGER, answer TEXT, state TEXT);
-        CREATE TABLE IF NOT EXISTS audit(at INTEGER, job TEXT, event TEXT, detail TEXT);
-        CREATE TABLE IF NOT EXISTS node(name TEXT PRIMARY KEY, body TEXT);
-    """)
+    try:
+        db.execute("SELECT id,at,status,charge,measured,answer,state FROM job LIMIT 0")
+        db.execute("SELECT at,job,event,detail FROM audit LIMIT 0")
+        db.execute("SELECT name,body FROM node LIMIT 0")
+        if db.execute(
+            "SELECT 1 FROM job WHERE typeof(charge)!='integer' OR charge NOT BETWEEN 0 AND ? LIMIT 1",
+            (LIMIT,),
+        ).fetchone():
+            raise ValueError("Invalid accounting record")
+    except (sqlite3.Error, ValueError):
+        db.close()
+        raise
     return db
 
 
@@ -684,38 +689,54 @@ def report(db, up):
 
 
 def watch():
-    db = connect()
     cfg = config()
     up = healthy()
     alarm = PRIVATE / "alerted"
-    if not up and not alarm.exists():
-        record(db, "watch", "down", {})
-        sp.run(
-            ["systemctl", "--user", "restart", "kodama.service"],
-            timeout=35,
-            check=False,
-        )
+    attempted = PRIVATE / "restart-attempted"
+    try:
+        db = connect()
+    except (sqlite3.Error, ValueError):
+        db = None
+        up = False
+    if not up and not attempted.exists():
+        attempted.touch()
+        if db is not None:
+            record(db, "watch", "down", {})
+        try:
+            sp.run(
+                ["systemctl", "--user", "restart", "kodama.service"],
+                timeout=35,
+                check=False,
+            )
+        except (OSError, sp.SubprocessError):
+            pass
         for _ in range(10):
             time.sleep(2)
-            if healthy():
+            if db is not None and healthy():
                 up = True
                 break
-        if not up:
+    try:
+        if up:
+            alarm.unlink(missing_ok=True)
+            attempted.unlink(missing_ok=True)
+        elif not alarm.exists():
             kota(
                 "send_message",
+                request_id=f"kodama-down-{attempted.stat().st_mtime_ns}",
                 space=cfg["space"],
                 to=["agent:" + cfg["clarity"]],
                 text="Kodama on Studio failed its check again after a restart. See Status/Kodama.md.",
             )
             alarm.touch()
-    if up:
-        alarm.unlink(missing_ok=True)
-    kota(
-        "create_note",
-        path="@kosti/kodama/Status/Kodama.md",
-        content=report(db, up),
-        overwrite=True,
-    )
+    finally:
+        kota(
+            "create_note",
+            path="@kosti/kodama/Status/Kodama.md",
+            content=report(db, up)
+            if db is not None
+            else "# Kodama · down\n\nSpending and last answer unavailable. Check the ledger.",
+            overwrite=True,
+        )
 
 
 if __name__ == "__main__":
