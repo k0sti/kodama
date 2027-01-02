@@ -1,0 +1,8 @@
+[Unit]
+Description=Check Kodama every three minutes
+[Timer]
+OnActiveSec=3min
+OnUnitInactiveSec=3min
+AccuracySec=10s
+[Install]
+WantedBy=timers.target

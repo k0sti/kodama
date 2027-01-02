@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Install only the registered Studio device. Never enroll, fund or launch another agent.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+dest="$HOME/.local/share/space.kota.stream/kodama"
+units="$HOME/.config/systemd/user"
+test -s "$dest/config.json"
+test -s "$dest/jobs.db"
+test "$(git -C "$HOME/kota/repositories/kodama-jobs" branch --show-current)" = kodama-jobs
+test "$(df -BG --output=avail /home | tail -1 | tr -dc 0-9)" -gt 40
+test -x target/debug/kodama-studio
+systemd-analyze --user verify studio/kodama.service studio/kodama-watch.{service,timer}
+for unit in kodama.service kodama-watch.service kodama-watch.timer; do
+    install -m 600 "studio/$unit" "$units/$unit"
+done
+for file in target/debug/kodama-studio studio/agent.py; do
+    install -m 700 "$file" "$dest/$(basename "$file").new"
+    mv "$dest/$(basename "$file").new" "$dest/$(basename "$file")"
+done
+systemctl --user daemon-reload
+systemctl --user enable kodama.service kodama-watch.timer
+systemctl --user restart kodama.service
+systemctl --user start kodama-watch.timer
+for _ in {1..15}; do
+    if test -s "$dest/pong" && test "$(cat "$dest/pong")" = "$(systemctl --user show -p MainPID --value kodama.service)"; then
+        echo "Kodama connected"
+        exit 0
+    fi
+    sleep 1
+done
+echo "No device pong yet" >&2
+exit 1

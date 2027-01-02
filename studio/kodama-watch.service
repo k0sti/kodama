@@ -1,0 +1,7 @@
+[Unit]
+Description=Check the Kodama connection and Echo worker
+[Service]
+Type=oneshot
+UMask=0077
+Environment=PATH=/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin
+ExecStart=/run/current-system/sw/bin/python3 -I -B %h/.local/share/space.kota.stream/kodama/agent.py watch

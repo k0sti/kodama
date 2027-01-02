@@ -1,0 +1,16 @@
+[Unit]
+Description=Kodama managed Studio device
+After=kota.service
+StartLimitIntervalSec=180
+StartLimitBurst=5
+[Service]
+UMask=0077
+Nice=15
+Environment=PATH=%h/.cargo/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin
+ExecStart=/run/current-system/sw/bin/python3 -I -B %h/.local/share/space.kota.stream/kodama/agent.py serve
+Restart=always
+RestartSec=8
+KillMode=control-group
+TimeoutStopSec=15
+[Install]
+WantedBy=default.target
